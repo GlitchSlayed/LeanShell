@@ -38,6 +38,12 @@ The launcher and dock share one immutable app list. An app or audio icon batch u
 
 With 1,024 synthetic apps and one independently delivered 32-icon batch at a time, a fake dock counted [33 refresh calls before](https://github.com/GlitchSlayed/LeanShell/commit/ec599f36ed03e5b15d626563c13d25cd1cc5801f) and one now. Starting with one executable icon and 400 unrelated file-search icons in the launcher, the dock held 1,025 keys rather than 1,425. These count callbacks and map keys, **not** Windows repaints, physical memory or frame times. In Windows, check a visible panel, hidden dock and integrated launcher; change monitor scaling while icons arrive, then reopen a replaced app and check that old artwork does not return.
 
+### Grouping windows by app
+
+Match pinned apps first. Within each collection, try the window's AppUserModelID before its full executable path. A filename alone must not merge apps from different directories. [AppLookup](../core/src/app_lookup.rs) checks small collections directly. For at least 16 installed apps the indexer builds two stable orderings of row numbers, not another copy of the paths. Ties retain catalogue order.
+
+Compared with the [previous linear lookup](https://github.com/GlitchSlayed/LeanShell/commit/03fb693769f3eb25c71c20549d633cee23792721), 16,384 synthetic path and ID probes matched exactly. The dock grouping code also returned identical app order, labels and window membership for 36,864 synthetic windows. For 1,024 ASCII app IDs and paths, the two x64 index buffers held 40 KiB. The isolated 64-probe fixture went from 107,712 allocations/reallocations to zero after building the index. This excludes catalogue construction, Unicode conversions, OS calls and drawing. Run `cargo test --locked -p leanshell-core app_lookup::tests` for duplicate identities, extended-length paths, Unicode and frame-host cases.
+
 ### Executable icon caching
 
 The [command icon cache](../core/src/icons.rs) shares one key between a program's windows and audio sessions. A failed lookup is retried on the next requested snapshot, not on every row or an idle timer. Once neither source lists the program, discard both its pixels and the corresponding Direct2D bitmap. Reopening it permits a fresh icon.

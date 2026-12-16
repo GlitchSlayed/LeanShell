@@ -29,7 +29,7 @@ use crate::dock::{self, Dock};
 use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
 use crate::history::History;
-use crate::indexer::{AppEntry, IconPixels, IndexEvent, Indexer};
+use crate::indexer::{IconPixels, IndexEvent, Indexer};
 use crate::messages::{
     WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_QUIT, WM_APP_RELOAD, WM_APP_SHOW, WM_APP_TOGGLE,
     WM_APP_UPDATE_READY, WM_EXPLORER_REAP_CHECK, WM_FOREGROUND_CHANGED, WM_SHELL_CHORD, WM_SHOW_NOW, WM_WM_ACTION,
@@ -475,7 +475,7 @@ struct Launcher {
     /// value last sent for it.
     slider_drag: Option<(String, Option<u32>)>,
 
-    apps: Arc<[AppEntry]>,
+    apps: Arc<leanshell_core::app_lookup::AppLookup>,
     icons: HashMap<String, Arc<IconPixels>>,
     history: History,
     indexer: Indexer,

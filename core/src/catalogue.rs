@@ -1,12 +1,12 @@
 //! Reconcile a complete app scan with the catalogue already shown.
 //! The platform enumerator owns and de-duplicates the opaque icon sources.
 
-use crate::AppEntry;
+use crate::{AppEntry, app_lookup::AppLookup};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub struct Catalogue {
-    entries: Arc<[AppEntry]>,
+    entries: Arc<AppLookup>,
     /// Track all IDs, not just successfully fetched icons: the dock may
     /// already have its own higher-resolution artwork for a failed lookup.
     index: HashMap<String, Slot>,
@@ -19,7 +19,7 @@ struct Slot {
 }
 
 pub struct AppSnapshot {
-    pub entries: Arc<[AppEntry]>,
+    pub entries: Arc<AppLookup>,
     pub retired: Vec<String>,
 }
 
@@ -68,7 +68,7 @@ impl Catalogue {
         retired.extend(self.index.drain().map(|(key, _)| key));
         self.index = next;
         self.missing = pending.len();
-        self.entries = entries.into();
+        self.entries = Arc::new(AppLookup::new(entries));
         let update = AppSnapshot {
             entries: Arc::clone(&self.entries),
             retired,

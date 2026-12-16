@@ -3,6 +3,7 @@
 //! Contains data models, configuration, search grammar, launch history, and calculator logic.
 //! Strictly decoupled from Win32 platform types and UI drawing libraries.
 
+pub mod app_lookup;
 pub mod calc;
 pub mod catalogue;
 pub mod command;

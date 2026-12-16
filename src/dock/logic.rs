@@ -1,7 +1,9 @@
 //! Matching and DIP geometry.
 
 use crate::config::WindowListMode;
+#[cfg(test)]
 use crate::indexer::AppEntry;
+pub use leanshell_core::app_lookup::match_app;
 
 pub const DEFAULT_APP_ICON_SIZE: f32 = 32.0;
 pub const MIN_APP_ICON_SIZE: f32 = 24.0;
@@ -458,34 +460,6 @@ pub fn wheel_desktop(travel: i32, delta: i32) -> (Option<bool>, i32) {
     } else {
         (None, travel)
     }
-}
-
-fn normalize(path: &str) -> String {
-    path.trim()
-        .trim_matches('"')
-        .replace('/', "\\")
-        .trim_start_matches(r"\\?\")
-        .to_lowercase()
-}
-
-/// Paths must match completely: unrelated programs often share a filename.
-pub fn match_app<'a>(apps: &'a [AppEntry], exe: &str, aumid: Option<&str>) -> Option<&'a AppEntry> {
-    if let Some(id) = aumid.filter(|s| !s.is_empty())
-        && let Some(app) = apps.iter().find(|app| app.id.eq_ignore_ascii_case(id))
-    {
-        return Some(app);
-    }
-    if exe.is_empty()
-        || exe
-            .rsplit(['\\', '/'])
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
-    {
-        return None;
-    }
-    let exe = normalize(exe);
-    apps.iter()
-        .find(|app| app.path.as_deref().is_some_and(|path| normalize(path) == exe) || normalize(&app.id) == exe)
 }
 
 /// Keeps items in the order they first appeared. The window list arrives in

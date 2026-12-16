@@ -160,7 +160,7 @@ struct State {
     display_mode: DisplayMode,
     panel_edge: PanelEdge,
     panel_align: PanelAlign,
-    apps: Arc<[AppEntry]>,
+    apps: Arc<leanshell_core::app_lookup::AppLookup>,
     icons: HashMap<String, Arc<IconPixels>>,
     artwork: artwork::Artwork,
     items: Vec<Item>,
@@ -661,7 +661,11 @@ impl Dock {
     }
 
     /// A catalogue change can affect window grouping. An icon batch cannot.
-    pub fn set_apps(&mut self, apps: &Arc<[AppEntry]>, icons: &HashMap<String, Arc<IconPixels>>) {
+    pub fn set_apps(
+        &mut self,
+        apps: &Arc<leanshell_core::app_lookup::AppLookup>,
+        icons: &HashMap<String, Arc<IconPixels>>,
+    ) {
         let mut s = self.state.borrow_mut();
         s.apps = Arc::clone(apps);
         let apps = apps.iter().filter_map(|app| icons.get_key_value(&app.id));
@@ -1024,24 +1028,25 @@ impl State {
         let mut items: Vec<Item> = Vec::new();
         for window in windows {
             let aumid = window_aumid(HWND(window.hwnd as _));
-            let app = logic::match_app(&self.pinned, &window.exe, aumid.as_deref())
-                .or_else(|| logic::match_app(&self.apps, &window.exe, aumid.as_deref()))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
-                    AppEntry {
-                        name: open_windows::program_name(&window.exe).into(),
-                        aliases: Vec::new(),
-                        id,
-                        path: (!window.exe.is_empty()).then(|| window.exe.clone()),
-                    }
-                });
-            if app.id.is_empty() {
+            let matched = logic::match_app(&self.pinned, &window.exe, aumid.as_deref())
+                .or_else(|| self.apps.find(&window.exe, aumid.as_deref()));
+            let id = matched
+                .map(|app| app.id.as_str())
+                .or_else(|| aumid.as_deref().filter(|value| !value.is_empty()))
+                .unwrap_or(&window.exe);
+            if id.is_empty() {
                 continue;
             }
-            if let Some(item) = items.iter_mut().find(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
+            if let Some(item) = items.iter_mut().find(|item| item.app.id.eq_ignore_ascii_case(id)) {
                 item.windows.push(window);
             } else {
+                // Clone the app metadata once per dock item, not once per window.
+                let app = matched.cloned().unwrap_or_else(|| AppEntry {
+                    name: open_windows::program_name(&window.exe).into(),
+                    aliases: Vec::new(),
+                    id: id.to_owned(),
+                    path: (!window.exe.is_empty()).then(|| window.exe.clone()),
+                });
                 items.push(Item {
                     app,
                     windows: vec![window],

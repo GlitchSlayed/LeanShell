@@ -28,6 +28,8 @@ Side-by-side release builds in separate target directories, Rust 1.99.1, Windows
 
 Reproduce with `cargo build --locked --target x86_64-pc-windows-gnu --release -p leanshell -p leanshell-settings`. Ensure the matching MinGW resource compiler is on PATH. Check the build output for resource warnings, inspect the PE subsystem and `.rsrc` section, and compare exact file lengths. The shell stays under the 3 MB budget in these builds. A native Windows test remains necessary for runtime budgets.
 
+At the [incremental dock checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/03fb693769f3eb25c71c20549d633cee23792721), the same build produced a 2,700,288-byte shell, 1,393,538-byte Settings app and 3,011,028-byte setup executable. The 3 MB ceiling is for the shell, not the installer that embeds both programs. The setup archive contained both matching executables, the README and the license. No binaries were run for this size check.
+
 ## Reference Hardware Baseline (Wisp 0.2.0 Reference)
 - **CPU:** 12th Gen Intel(R) Core(TM) i5-12500H
 - **Memory:** 16 GB RAM
