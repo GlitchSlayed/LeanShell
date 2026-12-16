@@ -110,6 +110,7 @@ struct Target {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
+    matched: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
     query_layout: Option<CachedLayout>,
     chip_layout: Option<CachedLayout>,
@@ -298,6 +299,7 @@ impl Renderer {
             Ok(Target {
                 brush: rt.CreateSolidColorBrush(&white, None)?,
                 accent: rt.CreateSolidColorBrush(&white, None)?,
+                matched: rt.CreateSolidColorBrush(&white, None)?,
                 bitmaps: HashMap::new(),
                 query_layout: None,
                 chip_layout: None,
@@ -447,6 +449,9 @@ unsafe fn draw_frame(
         let brush = &t.brush;
         let accent = &t.accent;
         accent.SetColor(&p.accent);
+        // Cached title layouts retain this brush. A theme change updates
+        // every highlight without invalidating layouts or tinting controls.
+        t.matched.SetColor(&p.matched);
 
         // The query box is drawn from y = 0 and moved to where it sits.
         let window_h = f.content_size.map_or(rt.GetSize().height, |s| s.1);
@@ -603,7 +608,7 @@ unsafe fn draw_frame(
                             startPosition: start,
                             length,
                         };
-                        title.SetDrawingEffect(&accent.cast::<windows::core::IUnknown>()?, range)?;
+                        title.SetDrawingEffect(&t.matched.cast::<windows::core::IUnknown>()?, range)?;
                         title.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
                     }
                     t.titles[row] = Some(CachedTitle {

@@ -1,3 +1,5 @@
+use leanshell_render::{Color, color::RowInk};
+use leanshell_ui_d2d::to_d2d_color;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 /// Brand color from `assets/icon.svg`.
@@ -23,9 +25,6 @@ pub struct Tint {
 impl Tint {
     /// How much of the theme's acrylic the color covers when `AA` is absent.
     const DEFAULT_ALPHA: f32 = 0.75;
-    /// Below this strength the surface looks mostly like the theme's own
-    /// acrylic, so the text follows the theme instead of the color.
-    const TEXT_ALPHA: f32 = 0.4;
 
     /// Reads `#RRGGBB` or `#RRGGBBAA`. An empty string means no tint.
     pub fn parse(text: &str) -> Option<Self> {
@@ -47,21 +46,6 @@ impl Tint {
                 ..self
             }
         }
-    }
-
-    /// Whether light text reads better on this color, by WCAG relative luminance.
-    pub fn is_dark(self) -> bool {
-        let channel = |shift: u32| {
-            let c = ((self.rgb >> shift) & 0xFF) as f32 / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-        // Above ~0.18, black text has more contrast than white.
-        luminance < 0.18
     }
 }
 
@@ -103,6 +87,7 @@ pub struct Palette {
     pub row_selected: D2D1_COLOR_F,
     pub divider: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    pub matched: D2D1_COLOR_F,
     pub text_selection: D2D1_COLOR_F,
     pub tile: D2D1_COLOR_F,
     pub scrollbar: D2D1_COLOR_F,
@@ -116,24 +101,22 @@ impl Palette {
     /// The palette for `dark` and `translucent`, recolored by `tint`. A
     /// translucent surface keeps the theme's own acrylic and lays the color
     /// over it at the tint's strength: at none it looks like the theme, at
-    /// full strength it is the color alone. Text is light or dark for the
-    /// color's brightness, or the theme's while the color is too faint to set
-    /// the surface's look.
+    /// full strength it is the color alone. Select text from the composed
+    /// result instead of treating a translucent tint as a solid fill.
     pub fn with_tint(dark: bool, translucent: bool, tint: Option<Tint>) -> Self {
-        let Some(tint) = tint else {
-            return Self::new(dark, translucent);
-        };
-        let alpha = tint.alpha.unwrap_or(Tint::DEFAULT_ALPHA);
-        let text_dark = if alpha < Tint::TEXT_ALPHA { dark } else { tint.is_dark() };
         let theme = Self::new(dark, translucent);
-        let mut palette = Self::new(text_dark, translucent);
-        if translucent {
-            palette.background = over(theme.background, tint.rgb, alpha);
-            palette.acrylic_tint = theme.acrylic_tint;
-        } else {
-            palette.background = over(theme.background, tint.rgb, alpha);
+        let Some(tint) = tint else { return theme };
+        let background = over(theme.background, tint.rgb, tint.alpha.unwrap_or(Tint::DEFAULT_ALPHA));
+        let sample = |c: D2D1_COLOR_F| Color::rgba(c.r, c.g, c.b, c.a);
+        let ink = RowInk::choose(sample(background), sample(theme.acrylic_tint));
+        Self {
+            background,
+            acrylic_tint: theme.acrylic_tint,
+            text: to_d2d_color(ink.text),
+            matched: to_d2d_color(ink.matched),
+            row_selected: to_d2d_color(ink.selection),
+            ..Self::new(ink.dark_surface, translucent)
         }
-        palette
     }
 
     /// A translucent fill lets the acrylic or mica backdrop show through.
@@ -151,6 +134,7 @@ impl Palette {
                 row_selected: rgba(0xFFFFFF, 0.08),
                 divider: rgba(0xFFFFFF, 0.08),
                 accent: rgba(0x22D3EE, 1.0),
+                matched: rgba(RowInk::default_match(dark), 1.0),
                 text_selection: rgba(BRAND, 0.6),
                 tile: rgba(0xFFFFFF, 0.07),
                 scrollbar: rgba(0xFFFFFF, 0.22),
@@ -170,6 +154,7 @@ impl Palette {
                 row_selected: rgba(0x000000, 0.055),
                 divider: rgba(0x000000, 0.08),
                 accent: rgba(BRAND, 1.0),
+                matched: rgba(RowInk::default_match(dark), 1.0),
                 text_selection: rgba(BRAND, 0.3),
                 tile: rgba(0x000000, 0.05),
                 scrollbar: rgba(0x000000, 0.25),
@@ -431,10 +416,15 @@ mod tests {
 
     #[test]
     fn tints_choose_readable_text() {
-        assert!(Tint::parse("#000000").unwrap().is_dark());
-        assert!(Tint::parse("#1E3A8A").unwrap().is_dark());
-        assert!(!Tint::parse("#FFFFFF").unwrap().is_dark());
-        assert!(!Tint::parse("#FDE047").unwrap().is_dark());
+        for (rgb, light_text) in [
+            ("#000000", true),
+            ("#1E3A8A", true),
+            ("#FFFFFF", false),
+            ("#FDE047", false),
+        ] {
+            let palette = Palette::with_tint(false, false, Tint::parse(rgb));
+            assert_eq!(palette.text.r > 0.5, light_text);
+        }
         // Light text on a dark tint, whatever the theme says.
         let palette = Palette::with_tint(false, true, Tint::parse("#101010"));
         assert!(palette.text.r > 0.5);
@@ -510,8 +500,11 @@ mod tests {
             assert_eq!(actual.a, 1.);
         }
         for dark in [false, true] {
+            // The two half-strength examples above both finish above
+            // mid-gray's text crossover. Both need dark ink, unlike the
+            // old heuristic based solely on the tint's original RGB.
             let contrast = Tint::parse(if dark { "#FFFFFF80" } else { "#00000080" });
-            assert_ne!(Palette::with_tint(dark, true, contrast).text.r > 0.5, dark);
+            assert!(Palette::with_tint(dark, false, contrast).text.r < 0.5);
             assert_eq!(Palette::with_tint(dark, true, None).text.r > 0.5, dark);
         }
     }

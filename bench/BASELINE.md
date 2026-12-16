@@ -58,8 +58,17 @@ Run `cargo test --locked -p leanshell-render text::` and `cargo test --locked -p
 Run `cargo test --locked -p leanshell-core --test dock_geometry -- --nocapture` on any supported Rust host. The [fixture](../core/tests/dock_geometry.rs) supplies synthetic handles and screen dimensions. It checks app slots against status controls, follows each notification page in host order, and navigates window lists down to a single visible row.
 
 - **328,708** app and status centers at 96–192 DPI, covering 720–3840 physical pixels on the main axis and three icon scales.
+- **2,880** window-picker placements across all panel edges, including negative coordinates and 96–288 DPI. Each case checks that changing pages does not move the footer.
 - **92,450** tray icon centers and **26,328** window-list row centers at 96–288 DPI, including the pager and short final pages.
 
 These are layout checks, not measured mouse latency, CPU time or native Windows behavior. The [full-shell checklist](../docs/vm-testing.md#full-shell-tests-are-separate) covers real routing and anchor placement separately.
 
 The [portable dock checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/6dc900b1c21d293f83562b5fa2bdc780396e7804) cross-built with the Windows x64 GNU toolchain above. The shell was 2,759,680 bytes, Settings 1,409,427 bytes and setup 3,050,976 bytes. All three had resource sections. The two executables, `LICENSE` and `README.md` in the embedded archive matched the build outputs and source documents byte for byte. This did not run the installer.
+
+## Window identity and launcher contrast · 2026-12-16
+
+The [window identity checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/074a8049f09a3220eb48fbd4063cd88516c67cfd) produced Windows x64 GNU binaries of 2,762,752 bytes (shell), 1,434,379 (Settings) and 3,065,312 (setup). All had native resource sections. Both executables and the two documents in the embedded archive matched their inputs exactly. The installer was not run.
+
+Run `cargo test --locked -p leanshell-render color::tests` for the portable row checks. Each of **69,632** synthetic fills combines a light or dark base, 256 gray samples or 4,096 RGB grid samples, and eight alpha values. The gray and RGB sets overlap. Each case checks normal and selected rows, including both regular and matched title text.
+
+A separate Linux comparison of the previous and updated native palette calculations added both opaque and translucent modes. On the default opaque light theme, selected-row matches rose from **3.10:1 to 4.79:1**. Both title inks reached 4.5:1 across the 278,528 nominal row samples. This calculation uses [sRGB relative luminance](https://www.w3.org/TR/WCAG22/#dfn-relative-luminance) with the theme tint as the backdrop estimate. It does not sample real wallpaper, display output, antialiasing, secondary text or other controls.
