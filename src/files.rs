@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use leanshell_core::file_search::FileRequest;
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+pub use leanshell_core::FileHit;
+use leanshell_core::file_search::{CANDIDATES, FileRequest, Row, USER_FOLDERS, rank};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Search::*;
@@ -32,8 +32,6 @@ use everything::Everything;
 
 /// The index has no constant for this OLE DB dialect GUID in the `windows` crate.
 const DBGUID_DEFAULT: GUID = GUID::from_u128(0xc8b521fb_5cf3_11ce_ade5_00aa0044773d);
-/// Rows fetched per index query before filtering and ranking.
-const CANDIDATES: usize = 100;
 /// Rows asked from Everything. It covers every drive, so the newest 100 are
 /// mostly program and temp files, and older files in the user's folders would
 /// never be ranked.
@@ -44,20 +42,6 @@ const MAX_CHARS: usize = 1024;
 const PAUSE_BEFORE_SLOW_PASS: Duration = Duration::from_millis(80);
 /// How long to wait before trying to reopen an index that failed to open.
 const REOPEN_AFTER: Duration = Duration::from_secs(30);
-/// Folders under the user profile that hold the user's own files.
-const USER_FOLDERS: &[&str] = &["desktop", "documents", "downloads", "pictures", "videos", "music"];
-/// File types whose icon differs per file, so the icon is cached per path.
-const PER_FILE_ICONS: &[&str] = &["exe", "lnk", "ico", "url", "appref-ms"];
-
-pub struct FileHit {
-    pub name: String,
-    pub path: String,
-    pub is_folder: bool,
-    /// UTF-16 `(start, len)` ranges in `name` that match the query.
-    pub highlights: Vec<(u32, u32)>,
-    pub icon_key: String,
-}
-
 /// The worker sends each query's results, then a message with any icons it
 /// had to load. Icon loading takes longer than the query. An index query can
 /// send its results twice: the hits of its first pass, then all hits.
@@ -142,7 +126,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let profile = std::env::var("USERPROFILE").unwrap_or_default().to_lowercase();
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
     let mut index: Option<Index> = None;
     let mut everything: Option<Everything> = None;
     let mut spawn_failed_at: Option<Instant> = None;
@@ -420,12 +404,6 @@ impl<F: Fn()> Output<F> {
     }
 }
 
-pub struct Row {
-    pub name: String,
-    pub path: String,
-    pub is_folder: bool,
-}
-
 /// Fallback file search across standard user folders when Windows Search service is disabled or unavailable.
 fn fallback_scan(query: &str, profile: &str) -> Vec<Row> {
     if query.is_empty() || profile.is_empty() {
@@ -468,85 +446,6 @@ fn fetch(index: &mut Option<Index>, sql: &str) -> Vec<Row> {
             Vec::new()
         }
         None => Vec::new(),
-    }
-}
-
-/// Drops noise, then orders by name match, user folders, path depth and recency.
-/// `passes` holds the rows of each query, each newest first.
-fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
-    let pattern = Pattern::parse(&request.query, CaseMatching::Ignore, Normalization::Smart);
-    let word_count = request.query.split_whitespace().count();
-    let mut scored: Vec<(i64, FileHit)> = passes
-        .iter()
-        .flat_map(|rows| {
-            // Recency counts the same over Everything's 500 rows as over 100.
-            let per = rows.len().max(CANDIDATES);
-            rows.iter()
-                .enumerate()
-                .map(move |(position, row)| (position * CANDIDATES / per, row))
-        })
-        .filter(|(_, row)| !is_excluded(&row.path, &request.exclude))
-        .filter_map(|(position, row)| {
-            let (name_score, highlights) = matcher.score_words(&pattern, &row.name, word_count)?;
-            let recency = (CANDIDATES - position.min(CANDIDATES)) as i64 / 4;
-            let (in_user_folder, depth) = location(&row.path, profile);
-            let score = name_score as i64 + recency + if in_user_folder { 40 } else { 0 } - 4 * depth.min(10) as i64;
-            Some((
-                score,
-                FileHit {
-                    name: row.name.clone(),
-                    path: row.path.clone(),
-                    is_folder: row.is_folder,
-                    highlights,
-                    icon_key: icon_key(row),
-                },
-            ))
-        })
-        .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().take(request.limit).map(|(_, hit)| hit).collect()
-}
-
-/// True if the file or any folder in `path` starts with a dot, or if any
-/// folder in `path` is in `exclude`.
-fn is_excluded(path: &str, exclude: &[String]) -> bool {
-    let path = Path::new(path);
-    let hidden_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'));
-    let folders = path.parent().into_iter().flat_map(|p| p.iter());
-    hidden_name
-        || folders
-            .filter_map(|f| f.to_str())
-            .any(|folder| folder.starts_with('.') || exclude.iter().any(|e| e.eq_ignore_ascii_case(folder)))
-}
-
-/// Whether `path` is in one of the user's own folders, and how many folders
-/// deep it is below the user profile.
-fn location(path: &str, profile: &str) -> (bool, usize) {
-    let lower = path.to_lowercase();
-    let Some(rest) = lower.strip_prefix(profile).map(|r| r.trim_start_matches('\\')) else {
-        return (false, lower.matches('\\').count());
-    };
-    let top = rest.split('\\').next().unwrap_or("");
-    let in_user_folder = USER_FOLDERS.contains(&top) || top.starts_with("onedrive");
-    (in_user_folder, rest.matches('\\').count())
-}
-
-fn icon_key(row: &Row) -> String {
-    if row.is_folder {
-        return "file:<folder>".into();
-    }
-    let ext = Path::new(&row.path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if PER_FILE_ICONS.contains(&ext.as_str()) {
-        format!("file:{}", row.path.to_lowercase())
-    } else {
-        format!("file:.{ext}")
     }
 }
 
@@ -923,70 +822,5 @@ mod tests {
         )));
         let q = sql("50%_[a]");
         assert!(q[1].contains("System.FileName LIKE '%50[%][_][[]a]%'"));
-    }
-
-    #[test]
-    fn ranks_word_starts_above_matches_inside_names() {
-        let row = |name: &str| Row {
-            name: name.into(),
-            path: format!(r"C:\Users\me\Downloads\{name}"),
-            is_folder: false,
-        };
-        let request = Arc::new(FileRequest {
-            query: "setup".into(),
-            limit: 5,
-            exclude: Arc::from(Vec::new()),
-            everything: false,
-        });
-        // Both are the newest row of their query; the word start wins.
-        let passes = vec![vec![row("setup.exe")], vec![row("rsetup.exe")]];
-        let hits = rank(&passes, &request, r"c:\users\me", &mut NameMatcher::new());
-        let names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
-        assert_eq!(names, ["setup.exe", "rsetup.exe"]);
-        assert_eq!(hits[1].highlights, vec![(1, 5)]);
-    }
-
-    #[test]
-    fn excludes_noise_folders() {
-        let exclude: Vec<String> = vec!["node_modules".into(), "AppData".into()];
-        assert!(is_excluded(r"C:\Users\me\code\app\node_modules\x\README.md", &exclude));
-        assert!(is_excluded(r"C:\Users\me\appdata\Local\x.txt", &exclude));
-        assert!(is_excluded(r"C:\Users\me\.git\config", &exclude));
-        assert!(is_excluded(r"C:\Users\me\.claude.json.backup", &exclude));
-        assert!(!is_excluded(r"C:\Users\me\Documents\resume.pdf", &exclude));
-    }
-
-    #[test]
-    fn locates_user_folders() {
-        let profile = r"c:\users\me";
-        assert_eq!(location(r"C:\Users\me\Downloads\a.pdf", profile), (true, 1));
-        assert_eq!(location(r"C:\Users\me\OneDrive - Work\Docs\a.pdf", profile), (true, 2));
-        assert_eq!(location(r"C:\Users\me\code\proj\src\a.rs", profile), (false, 3));
-    }
-
-    #[test]
-    fn ranks_user_files_above_deep_matches() {
-        let rows = vec![
-            Row {
-                name: "resume.txt".into(),
-                path: r"C:\Users\me\code\a\b\c\d\resume.txt".into(),
-                is_folder: false,
-            },
-            Row {
-                name: "Resume.pdf".into(),
-                path: r"C:\Users\me\Downloads\Resume.pdf".into(),
-                is_folder: false,
-            },
-        ];
-        let request = Arc::new(FileRequest {
-            query: "resume".into(),
-            limit: 5,
-            exclude: Arc::from(Vec::new()),
-            everything: false,
-        });
-        let hits = rank(&[rows], &request, r"c:\users\me", &mut NameMatcher::new());
-        assert_eq!(hits[0].path, r"C:\Users\me\Downloads\Resume.pdf");
-        assert_eq!(hits[0].highlights, vec![(0, 6)]);
-        assert_eq!(hits[0].icon_key, "file:.pdf");
     }
 }
