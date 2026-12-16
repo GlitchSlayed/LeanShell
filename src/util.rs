@@ -17,6 +17,22 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// Request one leave notification for the caller's own client area.
+pub(crate) fn request_mouse_leave(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+    // SAFETY: called on the window's UI thread with a live HWND. Windows
+    // reads the initialized structure synchronously and retains no pointer.
+    unsafe {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        })
+        .is_ok()
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

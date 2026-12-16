@@ -659,7 +659,7 @@ fn draw_calendar(
     label: &mut String,
 ) {
     use leanshell_render::calendar;
-    let Input::Calendar { view, time } = &widget.input else {
+    let Input::Calendar { view, time, hover } = &widget.input else {
         return;
     };
     let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -681,10 +681,14 @@ fn draw_calendar(
             rect(title.left + 82.0, title.top, title.right, title.bottom),
             brush,
         );
-        for (button, title, _) in calendar::buttons(&bounds, *view) {
+        for (button, title, action) in calendar::buttons(&bounds, *view) {
             let b = area(button);
             brush.SetColor(&p.tile);
             painter.rt.FillRoundedRectangle(&rounded(b, 6.0), brush);
+            if *hover == Some(action) {
+                brush.SetColor(&p.accent);
+                painter.rt.DrawRoundedRectangle(&rounded(b, 6.0), brush, 1.5, None);
+            }
             brush.SetColor(&p.text);
             let format = if button.w < 40.0 { &fm.letter } else { &fm.small };
             painter.draw(title, format, b, brush);
@@ -701,11 +705,20 @@ fn draw_calendar(
             let cell = calendar::cell(&bounds, i);
             let cx = cell.center_x();
             let badge = rounded(rect(cx - 18.0, cell.y + 2.0, cx + 18.0, cell.bottom() - 2.0), 10.0);
+            let pointed = *hover == Some(leanshell_core::calendar::Change::Select(date));
             if date == view.today {
                 brush.SetColor(&p.text);
                 painter.rt.FillRoundedRectangle(&badge, brush);
+                if pointed {
+                    brush.SetColor(&p.accent);
+                    painter.rt.DrawRoundedRectangle(&badge, brush, 1.5, None);
+                }
                 brush.SetColor(&p.background_solid);
             } else {
+                if pointed {
+                    brush.SetColor(&p.tile);
+                    painter.rt.FillRoundedRectangle(&badge, brush);
+                }
                 if date == view.selected {
                     brush.SetColor(&p.accent);
                     painter.rt.DrawRoundedRectangle(&badge, brush, 1.5, None);

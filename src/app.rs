@@ -2341,9 +2341,11 @@ impl Launcher {
             return;
         }
         if self.surface.is_some() {
-            if let Some((index, _, _)) = self.widget_hit(x, y) {
+            let hit = self.widget_hit(x, y);
+            if let Some((index, _, _)) = hit {
                 self.point_widget(index);
             }
+            self.point_calendar(hit);
             return;
         }
         if let Some(row) = self.row_at(y)
@@ -2703,6 +2705,9 @@ impl Launcher {
         if index == open.focus || index >= open.widgets.len() {
             return false;
         }
+        if let Some(previous) = open.widgets.get_mut(open.focus) {
+            previous.point_calendar(None, || false);
+        }
         open.focus = index;
         open.stop = open.widgets[index].first_stop();
         true
@@ -2711,6 +2716,16 @@ impl Launcher {
     /// Hover should never move a scrolled control away from the pointer.
     fn point_widget(&mut self, index: usize) {
         if self.set_widget_focus(index) {
+            self.invalidate();
+        }
+    }
+
+    fn point_calendar(&mut self, hit: Option<(usize, f32, f32)>) {
+        let Some(open) = &mut self.surface else { return };
+        let point = hit.and_then(|(index, x, y)| open.rects.get(index).map(|r| (r, x, y)));
+        if let Some(widget) = open.widgets.get_mut(open.focus)
+            && widget.point_calendar(point, || util::request_mouse_leave(self.hwnd))
+        {
             self.invalidate();
         }
     }
@@ -2733,6 +2748,7 @@ impl Launcher {
 
     /// Handles keys while a surface is open. Returns false for keys that edit the filter.
     fn on_surface_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        self.point_calendar(None);
         if let surface::radios::Phase::Password(name) = &self.radios.phase {
             let name = name.clone();
             match vk {
@@ -2976,6 +2992,7 @@ impl Launcher {
     }
 
     fn on_surface_wheel(&mut self, up: bool) {
+        self.point_calendar(None);
         let view_h = self.view_height();
         if let Some(open) = &mut self.surface {
             let max = (nav::content_height(&open.rects) - view_h).max(0.0);
@@ -3566,6 +3583,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             });
+        }
+        WM_MOUSELEAVE => {
+            with_launcher(|l| l.point_calendar(None));
         }
         WM_CAPTURECHANGED => {
             with_launcher(|l| {

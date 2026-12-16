@@ -100,6 +100,7 @@ pub enum Input {
     Calendar {
         view: View,
         time: String,
+        hover: Option<leanshell_core::calendar::Change>,
     },
     /// Shows a value, such as the time.
     Info {
@@ -173,8 +174,30 @@ impl Widget {
             label,
             time::calendar_date(view.selected),
             glyph::CLOCK,
-            Input::Calendar { view, time: clock },
+            Input::Calendar {
+                view,
+                time: clock,
+                hover: None,
+            },
         )
+    }
+
+    /// A pointer hint never applies a change. If the window cannot tell us
+    /// when the pointer leaves, skip highlighting rather than leave it stuck.
+    pub(crate) fn point_calendar(
+        &mut self,
+        point: Option<(&leanshell_render::Rect, f32, f32)>,
+        request_leave: impl FnOnce() -> bool,
+    ) -> bool {
+        let Input::Calendar { view, hover, .. } = &mut self.input else {
+            return false;
+        };
+        let next = point.and_then(|(r, x, y)| leanshell_render::calendar::hit(r, *view, x, y));
+        if *hover == next || (hover.is_none() && !request_leave()) {
+            return false;
+        }
+        *hover = next;
+        true
     }
 
     pub(crate) fn sample_slider(label: &str, level: SampleLevel) -> Self {

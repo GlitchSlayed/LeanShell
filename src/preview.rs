@@ -10,6 +10,7 @@ use leanshell_render::{Rect, calendar};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -417,7 +418,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // MK_LBUTTON is bit zero. Drag only within this window and do
             // not capture input from another app or from the desktop.
-            WM_MOUSEMOVE if wp.0 & 1 == 0 => with_view(Preview::stop_drag),
+            WM_MOUSEMOVE | WM_MOUSELEAVE if msg == WM_MOUSELEAVE || wp.0 & 1 == 0 => with_view(|view| {
+                view.stop_drag();
+                if let Some(Sample::Calendar(sample)) = &mut view.sample {
+                    let point = (msg == WM_MOUSEMOVE).then(|| {
+                        let (x, y) = surface_point(lp, GetDpiForWindow(hwnd));
+                        (&sample.bounds, x, y)
+                    });
+                    if sample
+                        .widget
+                        .point_calendar(point, || crate::util::request_mouse_leave(hwnd))
+                    {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }),
             WM_LBUTTONUP => with_view(Preview::stop_drag),
             WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_MOUSEMOVE => {
                 let dpi = GetDpiForWindow(hwnd).max(1);
@@ -552,6 +567,50 @@ mod tests {
     }
 
     #[test]
+    fn calendar_hover_shares_click_targets_without_moving_the_selection() {
+        let mut sample = SampleCalendar::sample().expect("sample leap day");
+        let bounds = &sample.bounds;
+        let widget = &mut sample.widget;
+        let Input::Calendar { view, .. } = widget.input else {
+            panic!("sample calendar")
+        };
+        let first = calendar::cell(bounds, 0);
+        let point = Some((bounds, first.x, first.y));
+        // No leave notification means no persistent hint.
+        assert!(!widget.point_calendar(point, || false));
+        let mut requests = 0;
+        let buttons = calendar::buttons(bounds, view).map(|(r, _, change)| (r, change));
+        let days = (0..view.rows() * 7).map(|i| {
+            (
+                calendar::cell(bounds, i),
+                Change::Select(view.cell(i).expect("valid day")),
+            )
+        });
+        for (rect, expected) in days.chain(buttons) {
+            assert!(widget.point_calendar(Some((bounds, rect.x, rect.y)), || {
+                requests += 1;
+                true
+            }));
+            assert!(
+                !widget.point_calendar(Some((bounds, rect.center_x(), rect.bottom() - 0.1)), || panic!(
+                    "same target"
+                ))
+            );
+            assert!(
+                matches!(widget.input, Input::Calendar { view: current, hover: Some(action), .. } if action == expected && current == view)
+            );
+            assert!(widget.activate(0).is_none());
+        }
+        assert_eq!(requests, 1);
+        let label = calendar::weekday(bounds, 0);
+        assert!(widget.point_calendar(Some((bounds, label.x, label.y)), || panic!("no target")));
+        assert!(widget.point_calendar(point, || true));
+        assert!(widget.point_calendar(None, || panic!("leave")));
+        assert!(!widget.point_calendar(None, || panic!("duplicate leave")));
+        assert!(matches!(widget.input, Input::Calendar { hover: None, view: current, .. } if current == view));
+    }
+
+    #[test]
     fn sample_is_inert_and_keeps_its_own_fixed_today() {
         let mut sample = SampleCalendar::sample().expect("sample leap day");
         let view = |sample: &SampleCalendar| {
@@ -559,7 +618,7 @@ mod tests {
             assert_eq!(frame.widgets.len(), 1);
             assert_eq!(frame.widgets[0].activate(0), None);
             assert!(frame.rects[0].h <= layout::ROW_H * frame.rows as f32);
-            let Input::Calendar { view, time } = &frame.widgets[0].input else {
+            let Input::Calendar { view, time, .. } = &frame.widgets[0].input else {
                 panic!("only the calendar is available")
             };
             assert_eq!(time, "12:34");
