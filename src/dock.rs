@@ -15,6 +15,8 @@ mod render;
 #[path = "dock/space.rs"]
 pub mod space;
 
+#[path = "dock/focus.rs"]
+mod focus;
 #[path = "dock/status.rs"]
 mod status;
 #[path = "dock/tray.rs"]
@@ -44,8 +46,8 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetDoubleClickTime, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-    VK_LBUTTON, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_SHIFT,
+    GetAsyncKeyState, GetDoubleClickTime, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_NEXT,
+    VK_PRIOR, VK_RBUTTON,
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -187,6 +189,7 @@ struct State {
     scroll: usize,
     capacity: usize,
     status: status::Status,
+    focus_clock: focus::Clock,
     hover_part: Option<logic::Part>,
     /// The pointer touched the bottom edge, so the dock slid in.
     revealed: bool,
@@ -330,6 +333,7 @@ impl Dock {
             scroll: 0,
             capacity: usize::MAX,
             status: status::read(),
+            focus_clock: focus::Clock::default(),
             hover_part: None,
             revealed: false,
             away: 0,
@@ -922,6 +926,7 @@ impl Drop for Dock {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
+            let _ = KillTimer(Some(self.hwnd), focus::TIMER);
             let _ = KillTimer(Some(self.hwnd), VOLUME_OSD_TIMER);
             // Remove the pointer before synchronous destruction can reenter the wndproc.
             let s = self.state.borrow();
@@ -981,6 +986,7 @@ impl State {
             capacity: *capacity,
             scroll: *scroll,
             status,
+            focus: self.focus_clock.label,
             hover_part: *hover_part,
             parts: &parts,
             tray,
@@ -2239,7 +2245,7 @@ impl State {
     }
 
     /// Offers LeanShell settings, window management, and full shell recovery.
-    fn panel_menu(&mut self) {
+    fn panel_menu(&mut self, clock: bool) {
         self.close_flyout();
         self.hide_tip();
         self.hide_windows();
@@ -2247,6 +2253,10 @@ impl State {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
+            if clock {
+                self.focus_clock.catch_up(self.hwnd);
+                self.focus_clock.append_menu(menu);
+            }
             let _ = AppendMenuW(menu, MF_STRING, 100, w!("LeanShell Settings"));
             let _ = AppendMenuW(menu, MF_STRING, 101, w!("Task View (Win+Tab)"));
             let _ = AppendMenuW(menu, MF_STRING, 102, w!("Toggle Window Tiling (Win+T)"));
@@ -2266,6 +2276,9 @@ impl State {
             )
             .0;
             let _ = DestroyMenu(menu);
+            if clock && self.focus_clock.menu_command(self.hwnd, command) {
+                return;
+            }
             match command {
                 100 => {
                     if let Err(error) = crate::launch::settings(false) {
@@ -2938,6 +2951,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let (backdrop, tint) = (s.backdrop, s.tint);
                     s.apply_material(dark, backdrop, tint);
                     if msg == WM_POWERBROADCAST {
+                        s.focus_clock.catch_up(hwnd);
                         s.update_status();
                     }
                 }
@@ -2949,7 +2963,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.update_status();
                     return LRESULT(0);
                 }
+                WM_TIMER if wp.0 == focus::TIMER => {
+                    s.focus_clock.tick(hwnd);
+                    return LRESULT(0);
+                }
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
+                    s.focus_clock.catch_up(hwnd);
                     s.update_status();
                     arm_clock(hwnd);
                     return LRESULT(0);
@@ -3061,6 +3080,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         s.hover = hover;
                         s.animate_hover();
                         s.hover_part = hover_part;
+                        if hover_part != Some(logic::Part::Clock) {
+                            s.focus_clock.clear_wheel();
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     s.hover_tip(match hover_part {
@@ -3081,6 +3103,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.hover = None;
                     s.animate_hover();
                     s.hover_part = None;
+                    s.focus_clock.clear_wheel();
                     s.hover_tip(None);
                     s.leave_windows();
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3113,9 +3136,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     eprintln!("Dock sound settings: {error}");
                                 }
                             }
-                            Some(logic::Part::Chevron) => s.panel_menu(),
+                            Some(logic::Part::Clock) => s.panel_menu(true),
                             Some(logic::Part::Tray(position)) => s.click_inline(position, Action::Menu),
-                            _ => s.panel_menu(),
+                            _ => s.panel_menu(false),
                         }
                     }
                     return LRESULT(0);
@@ -3128,14 +3151,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         x: (lp.0 as i16).into(),
                         y: ((lp.0 >> 16) as i16).into(),
                     };
-                    let _ = ScreenToClient(hwnd, &mut point);
+                    if !ScreenToClient(hwnd, &mut point).as_bool() {
+                        s.focus_clock.clear_wheel();
+                        return LRESULT(0);
+                    }
                     let client = LPARAM(((point.y as u16 as isize) << 16) | point.x as u16 as isize);
-                    if s.hit_part(client) == Some(logic::Part::Volume) {
+                    let part = s.hit_part(client);
+                    // The low word holds the modifiers at the moment of the wheel event.
+                    const MK_SHIFT: usize = 0x0004;
+                    const MK_CONTROL: usize = 0x0008;
+                    let shift = wp.0 & MK_SHIFT != 0;
+                    if part == Some(logic::Part::Clock) && wp.0 & MK_CONTROL != 0 && !shift {
+                        s.focus_clock.wheel(hwnd, delta);
+                        return LRESULT(0);
+                    }
+                    s.focus_clock.clear_wheel();
+                    if part == Some(logic::Part::Volume) {
                         s.wheel_volume(delta.into());
                         return LRESULT(0);
                     }
                     // Shift scrolls the apps when more run than fit.
-                    if GetKeyState(VK_SHIFT.0 as i32) >= 0 {
+                    if !shift {
                         s.wheel_desktops(delta.into());
                         return LRESULT(0);
                     }
@@ -3153,6 +3189,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_MOUSEHWHEEL => {
                     s.hide_windows();
+                    s.focus_clock.clear_wheel();
                     // Positive is a swipe toward the right.
                     s.wheel_desktops(-i32::from((wp.0 >> 16) as i16));
                     return LRESULT(0);

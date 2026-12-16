@@ -3,6 +3,7 @@
 
 use crate::config::WindowListMode;
 
+pub mod focus;
 pub mod tray_page;
 pub mod window_page;
 

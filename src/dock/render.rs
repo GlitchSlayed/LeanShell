@@ -136,6 +136,7 @@ pub struct Frame<'a> {
     pub capacity: usize,
     pub scroll: usize,
     pub status: &'a Status,
+    pub focus: leanshell_core::dock::focus::Readout,
     pub hover_part: Option<Part>,
     pub parts: &'a [Part],
     /// Every shown notification icon, and which of them sit in the dock.
@@ -1171,8 +1172,24 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 Part::Clock => {
                     brush.SetColor(&p.text);
                     text(rt, brush, &formats.time, &status.time, upper);
-                    brush.SetColor(&p.subtext);
-                    text(rt, brush, &formats.small, &status.date, lower);
+                    use leanshell_core::dock::focus::Readout;
+                    use leanshell_render::text::compose;
+                    let label = match frame.focus {
+                        Readout::Idle => status.date.as_str(),
+                        Readout::Done => "Done",
+                        Readout::Running(n) if frame.layout.vertical => {
+                            compose(&mut target.status_label, format_args!("{n}m"))
+                        }
+                        Readout::Running(n) => compose(&mut target.status_label, format_args!("Focus {n}m")),
+                        Readout::Paused(_) if frame.layout.vertical => "Paused",
+                        Readout::Paused(n) => compose(&mut target.status_label, format_args!("Hold {n}m")),
+                    };
+                    brush.SetColor(if frame.focus == Readout::Idle {
+                        &p.subtext
+                    } else {
+                        &p.matched
+                    });
+                    text(rt, brush, &formats.small, label, lower);
                 }
                 Part::Chevron | Part::Tray(_) => {}
             }

@@ -47,6 +47,8 @@ Hover an app with several open windows to choose one. If the list is too tall, c
 
 On short panels, extra promoted tray icons move into the chevron menu and return when there’s room. Use **Page Up/Down**, the wheel or the bottom arrow to page through a crowded tray.
 
+Right-click the clock to start a **25-minute focus timer**, pause it or resume it. **Ctrl+wheel** over the clock adds or subtracts five minutes at a time, up to three hours. The countdown replaces the date, not the time. When it reads **Done**, right-click to dismiss it. There is no alarm or saved session.
+
 The default dock follows the pointer's display and hides automatically. For a panel, set `display_mode = "panel"` and choose a `panel_edge`. Edit the existing keys in `%APPDATA%\leanshell\config.toml` or use **LeanShell Settings**. Nightly uses `%APPDATA%\leanshell-nightly\config.toml`. See the [default configuration](core/src/default-config.toml) for the available options.
 
 Press **Ctrl+F** in Settings to find a control across all six pages. Try `panel edge`, `dark` or `wm_gap`. Use **↑/↓** and **Enter** to reveal a control without applying it. **Esc** returns to the previous page and scroll position.
