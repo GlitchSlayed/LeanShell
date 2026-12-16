@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use windows::Win32::{
     Foundation::SYSTEMTIME,
+    Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK},
     System::{
         Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
         SystemInformation::{GetLocalTime, GetSystemTime},
@@ -129,6 +130,36 @@ fn minutes(t: &SYSTEMTIME) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe;
     days * 1440 + t.wHour as i64 * 60 + t.wMinute as i64
+}
+
+/// Convert the user locale's Monday-based digit to the clock's Sunday-based index.
+pub fn first_weekday() -> u8 {
+    let mut value = [0u16; 2];
+    // SAFETY: a null locale requests the user default. The buffer fits the digit and terminator.
+    let len = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IFIRSTDAYOFWEEK, Some(&mut value)) };
+    if len == 2 && (48..=54).contains(&value[0]) {
+        ((value[0] - 48 + 1) % 7) as u8
+    } else {
+        0
+    }
+}
+
+pub fn calendar_date(date: leanshell_core::calendar::Date) -> String {
+    format!(
+        "{}, {} {} {}",
+        WEEKDAYS[date.weekday() as usize],
+        date.day(),
+        MONTHS[date.month() as usize - 1],
+        date.year()
+    )
+}
+
+/// Delay until just past the next minute boundary, recomputed after clock changes.
+pub fn until_next_minute() -> u32 {
+    // SAFETY: this getter writes SYSTEMTIME into the binding's return value.
+    let now = unsafe { GetLocalTime() };
+    let elapsed = u32::from(now.wSecond) * 1000 + u32::from(now.wMilliseconds);
+    60_000u32.saturating_sub(elapsed) + 20
 }
 
 pub fn local() -> Clock {

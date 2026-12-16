@@ -671,6 +671,81 @@ fn d2d(r: &Rect, dx: f32, dy: f32) -> D2D_RECT_F {
     rect(r.x + dx, r.y + dy, r.x + r.w + dx, r.bottom() + dy)
 }
 
+/// Dates, weekdays and commands share the hit-test geometry. All text reuses
+/// the target's label and UTF-16 buffers, even for a full six-week grid.
+fn draw_calendar(
+    painter: &mut TextPainter<'_>,
+    fm: &Formats,
+    brush: &ID2D1SolidColorBrush,
+    p: &Palette,
+    widget: &Widget,
+    bounds: Rect,
+    label: &mut String,
+) {
+    use leanshell_render::calendar;
+    let Input::Calendar { view, time } = &widget.input else {
+        return;
+    };
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let area = |r: Rect| d2d(&r, 0.0, 0.0);
+    // SAFETY: the UI thread owns the active render target and brush, and
+    // all regions are finite DIPs relative to the clipped surface.
+    unsafe {
+        let title = area(calendar::title(&bounds));
+        brush.SetColor(&p.text);
+        painter.draw(
+            time,
+            &fm.value,
+            rect(title.left, title.top, title.left + 80.0, title.bottom),
+            brush,
+        );
+        painter.draw(
+            &widget.detail,
+            &fm.title,
+            rect(title.left + 82.0, title.top, title.right, title.bottom),
+            brush,
+        );
+        for (button, title, _) in calendar::buttons(&bounds, *view) {
+            let b = area(button);
+            brush.SetColor(&p.tile);
+            painter.rt.FillRoundedRectangle(&rounded(b, 6.0), brush);
+            brush.SetColor(&p.text);
+            let format = if button.w < 40.0 { &fm.letter } else { &fm.small };
+            painter.draw(title, format, b, brush);
+        }
+        brush.SetColor(&p.subtext);
+        for column in 0..7 {
+            let name = weekday[(usize::from(view.first_weekday) + column) % 7];
+            painter.draw(name, &fm.small, area(calendar::weekday(&bounds, column)), brush);
+        }
+        for i in 0..view.rows() * 7 {
+            let Some(date) = view.cell(i) else {
+                continue;
+            };
+            let cell = calendar::cell(&bounds, i);
+            let cx = cell.center_x();
+            let badge = rounded(rect(cx - 18.0, cell.y + 2.0, cx + 18.0, cell.bottom() - 2.0), 10.0);
+            if date == view.today {
+                brush.SetColor(&p.text);
+                painter.rt.FillRoundedRectangle(&badge, brush);
+                brush.SetColor(&p.background_solid);
+            } else {
+                if date == view.selected {
+                    brush.SetColor(&p.accent);
+                    painter.rt.DrawRoundedRectangle(&badge, brush, 1.5, None);
+                }
+                brush.SetColor(if date.month() == view.selected.month() {
+                    &p.text
+                } else {
+                    &p.subtext
+                });
+            }
+            let day = compose(label, format_args!("{}", date.day()));
+            painter.draw(day, &fm.letter, area(cell), brush);
+        }
+    }
+}
+
 /// Draws a surface's widgets as tiles below the query box.
 unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame) -> Result<()> {
     unsafe {
@@ -834,13 +909,24 @@ unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
-            } else {
+            } else if !matches!(widget.input, Input::Calendar { .. }) {
                 brush.SetColor(&p.subtext);
                 painter.draw(widget.glyph, &fm.glyph, icon_rect, if active { accent } else { brush });
             }
             let text_x = left + 48.0;
 
             match &widget.input {
+                Input::Calendar { .. } => {
+                    draw_calendar(
+                        &mut painter,
+                        fm,
+                        brush,
+                        p,
+                        widget,
+                        Rect::new(left, top, r.w, r.h),
+                        &mut t.label,
+                    );
+                }
                 Input::Info { value } => {
                     brush.SetColor(&p.subtext);
                     let label = if widget.detail.is_empty() {

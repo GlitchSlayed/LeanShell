@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use leanshell_core::calendar::{Change as CalendarChange, Cursor as CalendarCursor, View as CalendarView};
 use leanshell_core::file_search::ActiveSearch;
 use leanshell_core::search::SearchRows;
 use windows::Win32::Foundation::*;
@@ -539,6 +540,9 @@ struct Morph {
 
 /// A surface shown instead of the results. The query filters its widgets.
 struct OpenSurface {
+    /// Per-open navigation, never written to the user's preferences.
+    calendar: CalendarCursor,
+    clock_only: bool,
     /// Index into `Launcher::surfaces`.
     index: usize,
     widgets: Vec<Widget>,
@@ -2433,6 +2437,7 @@ impl Launcher {
         let Some(spec) = self.surfaces.specs.get(index) else {
             return;
         };
+        let clock_only = spec.clock_only();
         let radio = match spec.title.as_str() {
             "Wi-Fi" => Some(true),
             "Bluetooth" => Some(false),
@@ -2445,6 +2450,8 @@ impl Launcher {
         }
         let rows_before = self.window_rows();
         self.surface = Some(OpenSurface {
+            calendar: CalendarCursor::default(),
+            clock_only: clock_only && radio.is_none(),
             index,
             widgets: Vec::new(),
             rects: Vec::new(),
@@ -2460,9 +2467,14 @@ impl Launcher {
         if self.window_rows() != rows_before {
             self.apply_size();
         }
-        self.commands.refresh();
-        unsafe {
-            SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
+        if !clock_only || radio.is_some() {
+            self.commands.refresh();
+            // SAFETY: the timer belongs to this live launcher window, with no callback.
+            unsafe {
+                SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
+            }
+        } else {
+            self.schedule_clock_tick();
         }
         self.invalidate();
     }
@@ -2497,7 +2509,7 @@ impl Launcher {
         open.widgets = if self.radios.wifi.is_some() {
             self.radios.widgets(self.editor.text())
         } else {
-            surface::resolve(spec, &self.command_state, self.editor.text())
+            surface::resolve(spec, &self.command_state, self.editor.text(), open.calendar)
         };
         open.rects = nav::layout(&open.widgets, crate::render::surface_width());
         let same = focused
@@ -2579,6 +2591,16 @@ impl Launcher {
         self.invalidate();
     }
 
+    fn change_calendar(&mut self, view: CalendarView, change: CalendarChange, reveal: bool) {
+        if let Some(open) = &mut self.surface {
+            open.calendar.apply(view, change);
+            self.update_surface();
+            if reveal {
+                self.scroll_surface_to_focus();
+            }
+        }
+    }
+
     /// Handles keys while a surface is open. Returns false for keys that edit the filter.
     fn on_surface_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         if let surface::radios::Phase::Password(name) = &self.radios.phase {
@@ -2637,6 +2659,26 @@ impl Launcher {
         };
         let count = open.widgets.len();
         let focus = open.focus;
+        if !ctrl
+            && !shift
+            && self.editor.text().is_empty()
+            && let Some(Input::Calendar { view, .. }) = open.widgets.get(focus).map(|w| &w.input)
+        {
+            let change = match vk {
+                VK_LEFT => Some(CalendarChange::Days(-1)),
+                VK_RIGHT => Some(CalendarChange::Days(1)),
+                VK_UP => Some(CalendarChange::Days(-7)),
+                VK_DOWN => Some(CalendarChange::Days(7)),
+                VK_PRIOR => Some(CalendarChange::PreviousMonth),
+                VK_NEXT => Some(CalendarChange::NextMonth),
+                VK_HOME => Some(CalendarChange::Today),
+                _ => None,
+            };
+            if let Some(change) = change {
+                self.change_calendar(*view, change, true);
+                return true;
+            }
+        }
         match vk {
             VK_ESCAPE => {
                 self.leave_surface();
@@ -2705,7 +2747,9 @@ impl Launcher {
         let Some(widget) = open.widgets.get(open.focus) else {
             return;
         };
-        if let Some(action) = widget.activate(open.stop) {
+        if let Input::Calendar { view, .. } = widget.input {
+            self.change_calendar(view, CalendarChange::Toggle, true);
+        } else if let Some(action) = widget.activate(open.stop) {
             let label = widget.label.clone();
             self.perform(&action, &label, Kind::Command, false);
         }
@@ -2738,6 +2782,12 @@ impl Launcher {
             return;
         };
         match &open.widgets[index].input {
+            Input::Calendar { view, .. } => {
+                let view = *view;
+                if let Some(change) = leanshell_render::calendar::hit(&open.rects[index], view, sx, sy) {
+                    self.change_calendar(view, change, false);
+                }
+            }
             Input::Slider { .. } => {
                 // A press on the track starts a drag instead; this is the
                 // speaker or the name, which mutes as Enter does.
@@ -2851,9 +2901,21 @@ impl Launcher {
         self.invalidate();
     }
 
+    fn schedule_clock_tick(&self) {
+        let delay = commands::time::until_next_minute();
+        // SAFETY: reuse the visible surface timer, replacing its previous interval.
+        unsafe {
+            SetTimer(Some(self.hwnd), SURFACE_TIMER, delay, None);
+        }
+    }
+
     fn surface_tick(&mut self) {
-        if self.visible && self.surface.is_some() {
-            if self.radios.wifi.is_some() {
+        if self.visible
+            && let Some(open) = &self.surface
+        {
+            if open.clock_only {
+                self.schedule_clock_tick();
+            } else if self.radios.wifi.is_some() {
                 self.radios.take();
                 self.radios.refresh(self.hwnd, WM_APP_COMMANDS);
             } else {
@@ -3476,6 +3538,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMECHANGE => {
             with_launcher(|l| {
+                if l.visible && l.surface.as_ref().is_some_and(|open| open.clock_only) {
+                    l.surface_tick();
+                }
                 if let Some(dock) = &l.dock {
                     dock.dispatch(msg, wparam, lparam);
                 }

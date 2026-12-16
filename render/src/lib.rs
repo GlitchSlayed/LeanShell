@@ -3,6 +3,7 @@
 //! Provides layout geometry, color palettes, and frame description
 //! structures consumed by the native Direct2D (`ui-d2d`) renderer.
 
+pub mod calendar;
 pub mod color;
 pub mod frame;
 pub mod layout;

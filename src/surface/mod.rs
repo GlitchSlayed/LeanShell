@@ -1,26 +1,21 @@
-//! Surfaces: small interfaces that Wisp composes for an intent, instead of a
-//! list of results. "Sound" shows the volume, the output devices and each
-//! app's volume; "Now" shows the time, battery, radios and what is playing.
-//!
-//! A surface is a spec: a title, keywords and a list of parts. Each part names
-//! something Wisp can read and change, such as `volume` or `wifi`, never code.
-//! Wisp resolves the parts against the latest state into widgets, so a surface
-//! stays live, and a spec can only use actions that Wisp already has. Specs
-//! are TOML; built-in ones ship in the executable, and users can add their own
-//! in `%APPDATA%\wisp\surfaces`.
+//! LeanShell surfaces compose built-in controls, not scripts. The "Now"
+//! surface combines a local calendar with power, radios and playback.
+//! Bundled TOML can be overridden in the channel's app-data surfaces folder.
 
 pub mod nav;
 pub mod radios;
 
 use std::path::PathBuf;
 
+use leanshell_core::calendar::{Cursor, Date, View};
 use serde::Deserialize;
 
 use crate::commands::{Command, State, glyph, media, time};
 use crate::search::{Action, Kind, ResultItem};
 use crate::util;
 
-const BUILT_IN: [(&str, &str); 4] = [
+const BUILT_IN: [(&str, &str); 5] = [
+    ("calendar.toml", include_str!("calendar.toml")),
     ("wifi.toml", include_str!("wifi.toml")),
     ("bluetooth.toml", include_str!("bluetooth.toml")),
     ("now.toml", include_str!("now.toml")),
@@ -51,6 +46,11 @@ pub enum Part {
     Clock {
         #[serde(default)]
         city: Option<String>,
+    },
+    /// A local week or month; the panel has no event or account provider.
+    Calendar {
+        #[serde(default)]
+        expanded: bool,
     },
     Battery,
     Networks,
@@ -92,6 +92,10 @@ impl Target {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
+    Calendar {
+        view: View,
+        time: String,
+    },
     /// Shows a value, such as the time.
     Info {
         value: String,
@@ -141,7 +145,7 @@ impl Widget {
     fn new(label: impl Into<String>, detail: impl Into<String>, glyph: &'static str, input: Input) -> Self {
         let wide = matches!(
             input,
-            Input::Slider { .. } | Input::Choice { .. } | Input::Buttons { .. }
+            Input::Calendar { .. } | Input::Slider { .. } | Input::Choice { .. } | Input::Buttons { .. }
         );
         Widget {
             id: String::new(),
@@ -192,7 +196,7 @@ impl Widget {
     /// The command or action Enter runs, with the cursor at `stop`.
     pub fn activate(&self, stop: usize) -> Option<Action> {
         match &self.input {
-            Input::Info { .. } => None,
+            Input::Info { .. } | Input::Calendar { .. } => None,
             Input::Toggle { command, .. } => Some(Action::Command(command.clone())),
             Input::Slider { muted, target, .. } => match target {
                 Target::Master => Some(Action::Command(Command::Mute(!muted))),
@@ -347,13 +351,13 @@ pub fn first_control(widgets: &[Widget]) -> usize {
 pub const GLYPH: &str = "\u{E80A}";
 
 /// The surface's widgets for the current state, keeping those that match `filter`.
-pub fn resolve(spec: &Spec, state: &State, filter: &str) -> Vec<Widget> {
+pub fn resolve(spec: &Spec, state: &State, filter: &str, calendar: Cursor) -> Vec<Widget> {
     let filter = filter.trim().to_lowercase();
     spec.parts
         .iter()
         .enumerate()
         .flat_map(|(index, part)| {
-            widgets(part, state).into_iter().map(move |mut widget| {
+            widgets(part, state, calendar).into_iter().map(move |mut widget| {
                 if spec.title == "Now" {
                     widget.quiet = true;
                     widget.wide = true;
@@ -381,6 +385,15 @@ const RUNNABLE: [&str; 12] = [
 const LINK_SCHEMES: [&str; 4] = ["http", "https", "ms-settings", "mailto"];
 
 impl Spec {
+    /// Clock-only panels need no periodic device queries.
+    pub fn clock_only(&self) -> bool {
+        !self.parts.is_empty()
+            && self
+                .parts
+                .iter()
+                .all(|p| matches!(p, Part::Clock { .. } | Part::Calendar { .. }))
+    }
+
     /// Checks what a valid TOML spec could still get wrong.
     fn check(&self) -> Result<(), String> {
         for part in &self.parts {
@@ -411,10 +424,23 @@ fn checking(label: &str, glyph: &'static str) -> Widget {
     Widget::new(label, "Checking…", glyph, Input::Info { value: "…".into() })
 }
 
-fn widgets(part: &Part, state: &State) -> Vec<Widget> {
+fn widgets(part: &Part, state: &State, calendar: Cursor) -> Vec<Widget> {
     match part {
         Part::Networks | Part::Devices => Vec::new(),
         Part::Clock { city } => clock(city.as_deref()),
+        Part::Calendar { expanded } => {
+            let now = time::local();
+            let Some(today) = Date::new(now.year, now.month, now.day) else {
+                return clock(None);
+            };
+            let view = calendar.view(today, time::first_weekday(), *expanded);
+            vec![Widget::new(
+                "Calendar · Local time",
+                time::calendar_date(view.selected),
+                glyph::CLOCK,
+                Input::Calendar { view, time: now.time() },
+            )]
+        }
         Part::Battery => match state.battery {
             None => vec![checking("Battery", BATTERY)],
             Some(None) => Vec::new(),
@@ -661,6 +687,24 @@ mod tests {
     }
 
     #[test]
+    fn calendar_browsing_does_not_dispatch_commands() {
+        for (text, expanded) in [(include_str!("calendar.toml"), true), (include_str!("now.toml"), false)] {
+            let spec: Spec = toml::from_str(text).unwrap();
+            assert_eq!(spec.clock_only(), expanded);
+            let widgets = resolve(&spec, &state(), "calendar", Cursor::default());
+            assert_eq!(widgets.len(), 1);
+            let widget = &widgets[0];
+            assert!(widget.wide);
+            assert_eq!(widget.activate(0), None);
+            let Input::Calendar { view, .. } = widget.input else {
+                panic!("missing calendar");
+            };
+            assert_eq!(view.expanded, expanded);
+            assert_eq!(view.selected, view.today);
+        }
+    }
+
+    #[test]
     fn finds_surfaces_by_keyword() {
         let library = Library::load();
         let titles = |q: &str| library.search(q).into_iter().map(|r| r.title).collect::<Vec<_>>();
@@ -685,7 +729,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let widgets = resolve(&spec, &state(), "");
+        let widgets = resolve(&spec, &state(), "", Cursor::default());
         let labels: Vec<_> = widgets.iter().map(|w| w.label.as_str()).collect();
         // Nothing plays, so media has no widget.
         assert_eq!(labels, ["Volume", "Spotify", "Battery"]);
@@ -698,7 +742,7 @@ mod tests {
                 target: Target::App(7)
             }
         );
-        assert_eq!(resolve(&spec, &state(), "spot").len(), 1);
+        assert_eq!(resolve(&spec, &state(), "spot", Cursor::default()).len(), 1);
     }
 
     #[test]
@@ -731,7 +775,12 @@ mod tests {
             toml::from_str("title = \"T\"\n[[part]]\nkind = \"volume\"\n[[part]]\nkind = \"apps\"\n").unwrap();
         let mut changed = state();
         changed.sessions[0].volume = 10;
-        let ids = |s: &State| resolve(&spec, s, "").into_iter().map(|w| w.id).collect::<Vec<_>>();
+        let ids = |s: &State| {
+            resolve(&spec, s, "", Cursor::default())
+                .into_iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&state()), ["part:0", "app:7"]);
         assert_eq!(ids(&state()), ids(&changed));
     }

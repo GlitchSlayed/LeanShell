@@ -1,0 +1,7 @@
+title = "Calendar"
+description = "Browse local dates · arrows for days and weeks · Page Up or Down for months"
+keywords = ["calendar", "month", "date", "today"]
+
+[[part]]
+kind = "calendar"
+expanded = true

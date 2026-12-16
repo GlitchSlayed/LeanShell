@@ -5,6 +5,7 @@
 
 pub mod app_lookup;
 pub mod calc;
+pub mod calendar;
 pub mod catalogue;
 pub mod command;
 pub mod config;

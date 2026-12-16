@@ -10,6 +10,9 @@ pub use leanshell_render::{
 };
 
 pub fn height(widget: &Widget, width: f32) -> f32 {
+    if let Input::Calendar { view, .. } = widget.input {
+        return leanshell_render::calendar::height(view);
+    }
     if widget.quiet {
         return if widget.footer && !widget.detail.is_empty() {
             64.0
@@ -54,6 +57,7 @@ pub fn focus_rect(widget: &Widget, rect: &Rect, stop: usize, view_h: f32) -> Rec
         return *rect;
     }
     match &widget.input {
+        Input::Calendar { view, .. } => Some(leanshell_render::calendar::cell(rect, view.selected_index())),
         Input::Choice { options, .. } => chip_rects(rect, options).nth(stop),
         Input::Buttons { buttons } => button_rects(rect, buttons.len()).nth(stop),
         _ => None,

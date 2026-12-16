@@ -33,8 +33,12 @@ These controls apply to a normal session, **not** the preview.
 | `?invoice` | Search files and folders without app results. |
 | `w code` | Find an open window by title without searching files. |
 | `sqrt(2) * 10` | Calculate locally. Press **Enter** to copy the answer. |
+| Click the panel clock or search `now` | See this week above quick controls. Choose **Month** for the full grid. |
+| Search `calendar` | Open directly in month view. The week starts on the day set in Windows. |
 | **Alt+Tab** / **Win+Tab** | Switch windows or open Task View. Tab and the mouse wheel move across pages when windows outgrow the display. |
 | **Win+Arrow** or drag to an edge | Snap a window. Automatic tiling is optional. |
+
+With the calendar focused and its filter empty, use **← / →** for a day, **↑ / ↓** for a week, **Page Up / Page Down** for a month and **Home** for today. **Enter** switches between week and month. **Tab** moves to other controls. The calendar shows local dates only, with no accounts or event sync.
 
 A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.
 
