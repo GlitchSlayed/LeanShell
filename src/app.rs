@@ -1785,7 +1785,7 @@ impl Launcher {
             }
         };
         match outcome {
-            Ok(()) => self.hide(),
+            Ok(()) => self.hide_after_launch(),
             Err(e) if launch::is_cancelled(&e) => {}
             Err(e) => tray::notify(
                 self.hwnd,
@@ -1793,6 +1793,21 @@ impl Launcher {
                 &e.message(),
                 true,
             ),
+        }
+    }
+
+    /// Dismissals and failures keep a draft. Only a successful activation
+    /// discards the completed search and any query behind a child view.
+    fn hide_after_launch(&mut self) {
+        self.hide();
+        self.editor.clear();
+        self.file_query.clear();
+        self.file_results.clear();
+        if let Some(scope) = &mut self.scope {
+            scope.query.clear();
+        }
+        if let Some(open) = &mut self.surface {
+            open.query.clear();
         }
     }
 
@@ -1817,10 +1832,10 @@ impl Launcher {
             },
             // These need the launcher's foreground rights, so they run here.
             Command::FocusWindow(hwnd) => {
-                if let Err(error) = commands::open_windows::focus(hwnd) {
-                    tray::notify(self.hwnd, crate::channel::NAME, &error, true);
+                match commands::open_windows::focus(hwnd) {
+                    Ok(()) => self.hide_after_launch(),
+                    Err(error) => tray::notify(self.hwnd, crate::channel::NAME, &error, true),
                 }
-                self.hide();
                 return;
             }
             Command::WindowControl(ref target, control) => {
@@ -1847,8 +1862,10 @@ impl Launcher {
                 return;
             }
             Command::WispSettings => {
-                let _ = launch::settings(false);
-                self.hide();
+                match launch::settings(false) {
+                    Ok(()) => self.hide_after_launch(),
+                    Err(error) => tray::notify(self.hwnd, "Could not open Settings", &error.message(), true),
+                }
                 return;
             }
             Command::UpdateNow => {
@@ -1982,8 +1999,7 @@ impl Launcher {
             actions,
             query: self.editor.text().to_string(),
         });
-        self.editor.select_all();
-        self.editor.insert("");
+        self.editor.clear();
         self.update_results();
     }
 
@@ -1993,8 +2009,7 @@ impl Launcher {
             return false;
         };
         self.list = None;
-        self.editor.select_all();
-        self.editor.insert(&scope.query);
+        self.editor.set_text(&scope.query);
         self.update_results();
         true
     }
@@ -2044,7 +2059,7 @@ impl Launcher {
         if let Some(path) = self.results.get(self.selected).and_then(ResultItem::path)
             && launch::reveal(path).is_ok()
         {
-            self.hide();
+            self.hide_after_launch();
         }
     }
 
@@ -2406,8 +2421,7 @@ impl Launcher {
             scroll: 0.0,
             query: self.editor.text().to_string(),
         });
-        self.editor.select_all();
-        self.editor.insert("");
+        self.editor.clear();
         self.results.clear();
         self.update_surface();
         if self.window_rows() != rows_before {
@@ -2429,8 +2443,7 @@ impl Launcher {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
         }
-        self.editor.select_all();
-        self.editor.insert(&open.query);
+        self.editor.set_text(&open.query);
         self.update_results();
         true
     }
@@ -2820,8 +2833,7 @@ impl Launcher {
         }
         self.leave_scope();
         self.leave_surface();
-        self.editor.select_all();
-        self.editor.insert(query);
+        self.editor.set_text(query);
         self.update_results();
         self.restart_caret();
     }

@@ -6,6 +6,7 @@
 pub mod calc;
 pub mod command;
 pub mod config;
+pub mod editor;
 pub mod file_search;
 pub mod glyphs;
 pub mod history;

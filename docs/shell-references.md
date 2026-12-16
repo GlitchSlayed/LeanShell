@@ -1,12 +1,20 @@
 # Windows shell implementation notes
 
-Source review for the overhaul from `abfe37f`. These are engineering comparisons, not benchmarks of other projects. No upstream runtime, plugin, implementation or assets are being imported. LeanShell remains a native Rust/Direct2D application with its original MIT notice.
+Source review for the overhaul from `abfe37f`. These are engineering comparisons, not benchmarks of other projects. LeanShell remains a native Rust/Direct2D application. Reuse is limited to compatible, reviewed changes noted below. No external shell runtime, plugin engine or assets are required.
 
 ## Launcher
 
 - **Open-Shell** ([MIT](https://github.com/Open-Shell/Open-Shell-Menu/blob/729c3686d093da88ac70095aff18d09f4f1352cf/LICENSE)): its [search requests](https://github.com/Open-Shell/Open-Shell-Menu/blob/729c3686d093da88ac70095aff18d09f4f1352cf/Src/StartMenu/StartMenuDLL/SearchManager.cpp#L114-L135) carry a changing identity and wake a worker, and the [ranking history](https://github.com/Open-Shell/Open-Shell-Menu/blob/729c3686d093da88ac70095aff18d09f4f1352cf/Src/StartMenu/StartMenuDLL/SearchManager.cpp#L208-L236) is bounded. Keep expensive providers off the message loop. Discard old responses by identity, not just query text (typing A → B → A can race). A history limit is a separate product choice; don't silently drop saved data.
 - **PowerToys Command Palette** ([MIT](https://github.com/microsoft/PowerToys/blob/ae9b3dc52a8c0d397ecf92a0891e677097d0d7bf/LICENSE)): [target/query preprocessing and subsequence checks](https://github.com/microsoft/PowerToys/blob/ae9b3dc52a8c0d397ecf92a0891e677097d0d7bf/src/modules/cmdpal/Microsoft.CmdPal.Common/Text/PrecomputedFuzzyMatcher.cs#L37-L100) offer a useful split between work done once and work done per keystroke. First remove avoidable per-candidate allocations. A full folded-name cache trades memory for lower CPU and needs an actual benchmark, especially for mixed scripts.
 - **Wisp** ([MIT](https://github.com/SumirSeth/wisp/blob/546e34fff04b4a5448a0805da277c29ccfb638cf/LICENSE)): compare the [file matcher](https://github.com/SumirSeth/wisp/blob/546e34fff04b4a5448a0805da277c29ccfb638cf/src/search.rs#L325-L338) with the [character and UTF-16 range logic](https://github.com/SumirSeth/wisp/blob/546e34fff04b4a5448a0805da277c29ccfb638cf/src/search.rs#L582-L631). Keep the different app and multiword-file policies. DirectWrite positions are UTF-16 code units; the candidate scorer uses Unicode scalar indices. A grapheme, scalar, byte and UTF-16 unit are not interchangeable.
+
+### Wisp changes reviewed separately
+
+The common ancestor of LeanShell `abfe37f` and [Wisp `546e34f`](https://github.com/SumirSeth/wisp/tree/546e34fff04b4a5448a0805da277c29ccfb638cf) is [`4d86a78`](https://github.com/SumirSeth/wisp/commit/4d86a783cf4b9c73202e72398c01b68b54f12267). At these revisions `git rev-list --left-right --count` reports 32 LeanShell-only and 374 Wisp-only commits. That includes merges, shared features ported independently and changes that don't fit an exclusive Windows shell. It is not a count of missing features.
+
+- **Adapted:** Sumir Seth's [completed-search reset](https://github.com/SumirSeth/wisp/commit/fc45b7e931aeecff266656d7301d05abf2f649ad) and [UTF-16 editor change](https://github.com/SumirSeth/wisp/commit/bc3cc278fddc78509ce15fff103579610a6179e3) under the [MIT license](../LICENSE). Completing an action clears the search and its saved parent queries. Merely dismissing the launcher keeps the draft. LeanShell also drops outstanding file replies, resets partial UTF-16 input on caret movement and puts the editor in portable core tests.
+- **Already present:** two-pass file lookup, Everything integration and conversion of indexed URLs into actual filesystem paths. Keep LeanShell's additional profile-folder fallback.
+- **Not imported:** the web bang catalogue conflicts with local exclusion syntax; copying regional calculator parsing verbatim could silently change a decimal into a different magnitude. Neither is required for shell ownership.
 
 ## Windows, panels and recovery
 

@@ -35,6 +35,8 @@ These controls apply to a normal session, **not** the preview.
 | **Alt+Tab** / **Win+Tab** | Switch windows or open Task View with desktop controls. |
 | **Win+Arrow** or drag to an edge | Snap a window. Automatic tiling is optional. |
 
+A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.
+
 The default dock follows the pointer's display and hides automatically. For a panel, set `display_mode = "panel"` and choose a `panel_edge`. Edit the existing keys in `%APPDATA%\leanshell\config.toml` or use **LeanShell Settings**. Nightly uses `%APPDATA%\leanshell-nightly\config.toml`. See the [default configuration](core/src/default-config.toml) for the available options.
 
 - **File search** can use a running Everything instance or the Windows Search index. A shallow scan of common profile folders provides limited fallback coverage. This is not a full-drive index.
@@ -88,6 +90,6 @@ The [roadmap](ROADMAP.md) separates the current launcher, shell and window contr
 
 ## Origins and license
 
-LeanShell began as a fork of [Wisp](https://github.com/SumirSeth/wisp) by Sumir Seth. Wisp's launcher and dock are the starting point. LeanShell focuses on owning the Windows shell, managing windows and making recovery explicit. Upstream changes are evaluated individually.
+LeanShell began as a fork of [Wisp](https://github.com/SumirSeth/wisp) by Sumir Seth. Wisp's launcher and dock are the starting point. LeanShell focuses on owning the Windows shell, managing windows and making recovery explicit. See [which upstream changes were adapted](docs/shell-references.md#wisp-changes-reviewed-separately).
 
 [MIT license](LICENSE) · Copyright © 2026 Sumir Seth and LeanShell Contributors.
