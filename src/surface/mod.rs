@@ -445,10 +445,11 @@ fn widgets(part: &Part, state: &State, calendar: Cursor) -> Vec<Widget> {
             None => vec![checking("Battery", BATTERY)],
             Some(None) => Vec::new(),
             Some(Some(battery)) => {
-                let detail = match (battery.plugged_in, battery.saver) {
-                    (true, _) => "Plugged in",
-                    (false, true) => "Battery saver",
-                    (false, false) => "On battery",
+                let detail = match (battery.charging, battery.plugged_in, battery.saver) {
+                    (true, _, _) => "Charging",
+                    (_, true, _) => "Plugged in",
+                    (_, _, true) => "Battery saver",
+                    _ => "On battery",
                 };
                 vec![Widget::new(
                     "Battery",
@@ -666,6 +667,7 @@ mod tests {
             battery: Some(Some(battery::State {
                 percent: 82,
                 plugged_in: true,
+                charging: false,
                 saver: false,
             })),
             sessions: vec![audio::Session {

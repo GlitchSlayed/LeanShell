@@ -19,6 +19,7 @@ pub mod space;
 mod focus;
 #[path = "dock/status.rs"]
 mod status;
+use status::Refresh;
 #[path = "dock/tray.rs"]
 mod tray;
 #[path = "dock/tray_page.rs"]
@@ -111,11 +112,14 @@ thread_local! { static EVENT_TARGET: Cell<HWND> = const { Cell::new(HWND(std::pt
 
 /// Fires [`CLOCK_TIMER`] just after the next minute starts.
 fn arm_clock(hwnd: HWND) {
-    // SAFETY: GetLocalTime reads system local time and SetTimer arms a timer on `hwnd`.
+    // SAFETY: The timer belongs to the dock window on this thread.
     unsafe {
-        let now = windows::Win32::System::SystemInformation::GetLocalTime();
-        let into_minute = u32::from(now.wSecond) * 1000 + u32::from(now.wMilliseconds);
-        SetTimer(Some(hwnd), CLOCK_TIMER, 60_000 - into_minute.min(59_999) + 20, None);
+        SetTimer(
+            Some(hwnd),
+            CLOCK_TIMER,
+            crate::commands::time::until_next_minute(),
+            None,
+        );
     }
 }
 
@@ -1516,7 +1520,7 @@ impl State {
             self.slide_to = 1.0;
         }
         self.start_slide(0.0);
-        self.update_status();
+        self.update_status(Refresh::All);
         self.refresh();
     }
 
@@ -2337,7 +2341,7 @@ impl State {
                 {
                     eprintln!("Dock mute: {error}");
                 }
-                self.update_status();
+                self.update_status(Refresh::Volume);
                 return;
             }
             logic::Part::Clock => {
@@ -2452,7 +2456,7 @@ impl State {
 
     /// Shows a Direct2D Volume/Mute OSD pill on the active monitor even if the dock is hidden.
     fn show_volume_osd(&mut self, percent: u32, muted: bool) {
-        self.update_status();
+        self.update_status(Refresh::Volume);
         self.tip_target = None;
         self.desktop_pill = None;
         self.volume_pill = Some((percent, muted));
@@ -2515,18 +2519,29 @@ impl State {
         {
             eprintln!("Dock volume: {error}");
         }
-        self.update_status();
+        self.update_status(Refresh::Volume);
     }
 
-    /// Rereads the status, redrawing if it changed.
-    fn update_status(&mut self) {
+    fn update_status(&mut self, what: Refresh) {
         let _span = crate::util::perf::Span::new("status");
-        let status = status::read();
-        if status != self.status {
-            self.status = status;
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+        let previous = self.status.devices();
+        if !self.status.refresh(what) {
+            return;
+        }
+        // Device arrival/removal changes the available app slots. Avoid
+        // moving a hidden dock to the current pointer's monitor.
+        if previous != self.status.devices() && self.visible && (self.revealed || self.slide.is_some()) {
+            self.hover = None;
+            self.hover_levels.fill(0.0);
+            self.hover_part = None;
+            self.hover_tip(None);
+            self.hide_windows();
+            self.focus_clock.clear_wheel();
+            self.place();
+        }
+        // SAFETY: Request a repaint on the owning dock window.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -2952,15 +2967,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.apply_material(dark, backdrop, tint);
                     if msg == WM_POWERBROADCAST {
                         s.focus_clock.catch_up(hwnd);
-                        s.update_status();
+                        s.update_status(Refresh::All);
+                        arm_clock(hwnd);
+                    } else if msg == WM_SETTINGCHANGE {
+                        s.update_status(Refresh::Clock);
                     }
                 }
                 WM_TIMECHANGE => {
-                    s.update_status();
+                    s.update_status(Refresh::Clock);
                     arm_clock(hwnd);
                 }
                 WM_DOCK_STATUS => {
-                    s.update_status();
+                    s.update_status(Refresh::Volume);
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == focus::TIMER => {
@@ -2969,7 +2987,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
                     s.focus_clock.catch_up(hwnd);
-                    s.update_status();
+                    s.update_status(Refresh::All);
                     arm_clock(hwnd);
                     return LRESULT(0);
                 }
