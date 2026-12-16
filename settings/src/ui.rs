@@ -629,11 +629,33 @@ impl Renderer {
     }
 }
 
+/// Config defaults are useful if a file is damaged, but must never be
+/// presented as the user's saved choices. Store::set still re-reads and
+/// validates the file before any edit.
+fn load_for_display(store: Option<&Store>) -> (Config, Option<&'static str>) {
+    let Some(store) = store else {
+        return (
+            Config::default(),
+            Some("AppData is unavailable. Showing defaults; edits cannot be saved."),
+        );
+    };
+    let created = store.ensure_exists().is_ok();
+    match store.load() {
+        Ok(config) if created => (config, None),
+        Ok(config) => (config, Some("Could not create config.toml. Check folder permissions.")),
+        Err(_) => (
+            Config::default(),
+            Some("Cannot load config.toml. Showing defaults. Repair the file before editing."),
+        ),
+    }
+}
+
 struct SettingsApp {
     hwnd: HWND,
     renderer: Renderer,
     store: Option<Store>,
     config_path_display: String,
+    config_warning: Option<&'static str>,
     pins_path: Option<std::path::PathBuf>,
     config: Config,
     autostart: bool,
@@ -664,10 +686,7 @@ impl SettingsApp {
     fn new(hwnd: HWND, dpi: f32, welcome: bool, page: Option<&str>) -> Result<Self, String> {
         let config_path = crate::config::path().ok();
         let store = config_path.clone().map(Store::new);
-        if let Some(ref s) = store {
-            let _ = s.ensure_exists();
-        }
-        let config = store.as_ref().and_then(|s| s.load().ok()).unwrap_or_default();
+        let (config, config_warning) = load_for_display(store.as_ref());
         let pins_path = config_path.as_ref().map(|p| p.with_file_name("dock-pins.toml"));
         let pinned_count = pins_path.as_ref().map(|p| crate::pins::load(p).len()).unwrap_or(0);
 
@@ -682,6 +701,7 @@ impl SettingsApp {
             hwnd,
             renderer,
             store,
+            config_warning,
             config_path_display: config_path
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -749,6 +769,7 @@ impl SettingsApp {
                         crate::system::has_shortcut_conflict(&updated.hotkey, self.powertoys_enabled);
                 }
                 self.config = updated;
+                self.config_warning = None;
                 self.status_message.clear();
                 crate::system::notify_launcher();
                 if key == "theme" {
@@ -969,8 +990,12 @@ impl SettingsApp {
                     match leanshell_platform_win::register_exclusive_shell(&exe) {
                         Ok(()) => {
                             self.exclusive_registered = true;
-                            self.set_key("shell_mode", "exclusive".into());
-                            self.status_message = "Exclusive shell registered (effective next logon).".into();
+                            self.status_message = if self.set_key("shell_mode", "exclusive".into()) {
+                                "LeanShell will replace Explorer at your next sign-in."
+                            } else {
+                                "Sign-in changed, but config.toml did not save. Review it before signing out."
+                            }
+                            .into();
                         }
                         Err(e) => self.status_message = format!("Shell registration failed: {e}"),
                     }
@@ -981,7 +1006,7 @@ impl SettingsApp {
             HitAction::UnregisterExclusiveShell => match leanshell_platform_win::unregister_exclusive_shell() {
                 Ok(()) => {
                     self.exclusive_registered = false;
-                    self.status_message = "Restored stock Windows shell in Winlogon registry.".into();
+                    self.status_message = "Removed the LeanShell sign-in setting. This is not a full recovery.".into();
                 }
                 Err(e) => self.status_message = format!("Restore failed: {e}"),
             },
@@ -1698,6 +1723,22 @@ impl<'a> Layout<'a> {
         }
     }
 
+    unsafe fn feedback(&mut self, app: &SettingsApp) {
+        // SAFETY: Called from the active Settings or onboarding draw pass.
+        unsafe {
+            if let Some(warning) = app.config_warning {
+                self.banner(warning, true);
+            }
+            // Validation is rendered beside the active editor instead.
+            if !app.status_message.is_empty() && !matches!(app.active_input, ActiveInput::Text { .. }) {
+                let warn = ["error", "Invalid", "Cannot", "failed", "did not save", "not found"]
+                    .iter()
+                    .any(|phrase| app.status_message.contains(phrase));
+                self.banner(&app.status_message, warn);
+            }
+        }
+    }
+
     unsafe fn banner(&mut self, msg: &str, warn: bool) {
         if msg.is_empty() {
             return;
@@ -2092,29 +2133,30 @@ unsafe fn draw_onboarding(
 
     // SAFETY: Active BeginDraw on rt.
     unsafe {
+        layout.feedback(app);
         match step {
             0 => {
                 layout.heading(
                     compose(&mut labels.caption, format_args!("Welcome to {}", crate::channel::NAME)),
-                    "100% native Win32 + Direct2D Windows 11 shell replacement with ~0% idle overhead.",
+                    "Changes save as you go. Closing this window will not undo them.",
                 );
                 layout.toggle(
                     "Start with Windows",
-                    "Launch automatically at user logon.",
+                    "Runs the full shell at sign-in, not the preview.",
                     app.autostart,
                     HitAction::ToggleAutostart,
                 );
                 layout.toggle(
-                    "Neuter Stock Shell Hosts",
-                    "Block StartMenuExperienceHost, SearchHost, Widgets & ShellExperienceHost.",
+                    "Disable Windows shell components",
+                    "May disable Start, Search and Widgets for all users. Requires admin access.",
                     app.config.neuter_shell_hosts,
                     HitAction::ToggleBool {
                         key: "neuter_shell_hosts",
                     },
                 );
                 layout.toggle(
-                    "Auto-Reap Background Explorer",
-                    "Terminate idle explorer.exe once the last folder window closes.",
+                    "Close idle Explorer",
+                    "LeanShell can stop Explorer after the last folder window closes.",
                     app.config.auto_reap_explorer,
                     HitAction::ToggleBool {
                         key: "auto_reap_explorer",
@@ -2140,11 +2182,11 @@ unsafe fn draw_onboarding(
             }
             _ => {
                 layout.heading(
-                    "Hybrid Window Management & Ready",
-                    "Keyboard + mouse tiling and native switchers.",
+                    "Window management",
+                    "Choose how LeanShell arranges windows and marks the active one.",
                 );
                 layout.toggle(
-                    "Hybrid Window Manager",
+                    "Window management",
                     "Direct2D Alt+Tab & Win+Tab, Win+Arrow snap, drag-to-snap, Win+T tiling.",
                     app.config.wm_enabled,
                     HitAction::ToggleBool { key: "wm_enabled" },
@@ -2155,7 +2197,6 @@ unsafe fn draw_onboarding(
                     app.config.wm_borders,
                     HitAction::ToggleBool { key: "wm_borders" },
                 );
-                layout.banner(&app.status_message, false);
             }
         }
 
@@ -2167,7 +2208,7 @@ unsafe fn draw_onboarding(
         };
         layout.button_row(
             compose(&mut labels.caption, format_args!("Step {} of 3", step + 1)),
-            "You can change any setting later in LeanShell Settings.",
+            "Changes are saved now. You can revisit them in Settings.",
             next_label,
             false,
             action,
@@ -2205,40 +2246,32 @@ unsafe fn draw_page_content(
 
     // SAFETY: Active BeginDraw on rt; all hit rects are in window DIPs matching WM_LBUTTONDOWN.
     unsafe {
-        // Text validation is shown beside the field, even on a scrolled page.
-        if !app.status_message.is_empty() && !matches!(app.active_input, ActiveInput::Text { .. }) {
-            l.banner(
-                &app.status_message,
-                app.status_message.contains("error")
-                    || app.status_message.contains("Invalid")
-                    || app.status_message.contains("Cannot"),
-            );
-        }
+        l.feedback(app);
 
         match app.page {
             Page::General => {
                 l.heading(
                     "General & System Shell",
-                    "Configure startup, exclusive shell takeover, and launcher shortcut.",
+                    "Starting LeanShell at sign-in and replacing Explorer are separate choices.",
                 );
                 l.toggle(
                     "Start with Windows",
-                    "Run LeanShell automatically when you sign in.",
+                    "Runs the full shell at sign-in, not the preview.",
                     app.autostart,
                     HitAction::ToggleAutostart,
                 );
                 if app.exclusive_registered {
                     l.button_row(
                         "Exclusive Windows Shell",
-                        "Registered in HKCU Winlogon\\Shell. Hold Shift at logon to bypass.",
-                        "Restore Explorer",
+                        "Undo the sign-in choice only. This is not a full recovery.",
+                        "Undo registration",
                         true,
                         HitAction::UnregisterExclusiveShell,
                     );
                 } else {
                     l.button_row(
                         "Exclusive Windows Shell",
-                        "Boot straight into LeanShell instead of Explorer on logon.",
+                        "Use LeanShell instead of Explorer at your next sign-in.",
                         "Register Shell",
                         false,
                         HitAction::RegisterExclusiveShell,
@@ -2246,7 +2279,7 @@ unsafe fn draw_page_content(
                 }
                 l.toggle(
                     "Crash Watchdog",
-                    "Automatically restore the taskbar if LeanShell exits unexpectedly.",
+                    "Try to recover if LeanShell exits unexpectedly.",
                     app.config.watchdog,
                     HitAction::ToggleBool { key: "watchdog" },
                 );
@@ -2257,16 +2290,16 @@ unsafe fn draw_page_content(
                     HitAction::ToggleBool { key: "claim_win_key" },
                 );
                 l.toggle(
-                    "Neuter Stock Shell Hosts",
-                    "Block StartMenu, SearchHost, Widgets & ShellExperienceHost via IFEO.",
+                    "Disable Windows shell components",
+                    "May disable Start, Search and Widgets for all users. Requires admin access.",
                     app.config.neuter_shell_hosts,
                     HitAction::ToggleBool {
                         key: "neuter_shell_hosts",
                     },
                 );
                 l.toggle(
-                    "Auto-Reap Explorer",
-                    "Quit idle explorer.exe once its last file browser window closes.",
+                    "Close idle Explorer",
+                    "LeanShell can stop Explorer after the last folder window closes.",
                     app.config.auto_reap_explorer,
                     HitAction::ToggleBool {
                         key: "auto_reap_explorer",
@@ -2503,10 +2536,7 @@ unsafe fn draw_page_content(
                         value,
                     },
                 );
-                l.banner(
-                    "Renderer: 100% Native Win32 + Direct2D (no external UI toolkit runtime).",
-                    false,
-                );
+                l.banner("Clear a custom color to follow the selected theme.", false);
             }
             Page::Search => {
                 l.heading(
@@ -2963,6 +2993,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_invalid_config_is_not_silently_presented_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = Store::new(path.clone());
+        assert!(load_for_display(None).1.is_some());
+        assert!(load_for_display(Some(&store)).1.is_none());
+        assert!(path.is_file());
+        for broken in ["[malformed", "max_results = 'wrong'"] {
+            std::fs::write(&path, broken).unwrap();
+            let (config, warning) = load_for_display(Some(&store));
+            assert_eq!(config, Config::default());
+            assert!(warning.is_some());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+        std::fs::write(&path, "max_results = 3").unwrap();
+        let (config, warning) = load_for_display(Some(&store));
+        assert!(warning.is_none());
+        assert_eq!(config.max_results, 3);
+    }
 
     #[test]
     fn a_draft_renders_one_complete_unicode_scalar_and_backspaces_it_once() {
