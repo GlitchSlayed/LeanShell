@@ -95,6 +95,7 @@ impl FileSearch {
                 icon_size,
                 icons_sent: HashSet::new(),
                 forget: worker_forget,
+                apartment: leanshell_platform_win::ComApartment::sta().ok(),
             };
             worker(rx, replies, output);
         });
@@ -124,9 +125,8 @@ impl Drop for FileSearch {
 }
 
 fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Output<impl Fn()>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    // The output owns the apartment until all local provider handles drop.
+    // Everything IPC and the profile fallback still work without COM.
     let profile = std::env::var("USERPROFILE").unwrap_or_default();
     let mut index: Option<Index> = None;
     let mut everything: Option<Everything> = None;
@@ -195,7 +195,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             next = next_request(&messages);
             continue;
         }
-        if index.is_none() && failed_at.is_none_or(|t| t.elapsed() > REOPEN_AFTER) {
+        if output.apartment.is_some() && index.is_none() && failed_at.is_none_or(|t| t.elapsed() > REOPEN_AFTER) {
             match unsafe { Index::open() } {
                 Ok(opened) => index = Some(opened),
                 Err(e) => {
@@ -373,6 +373,7 @@ struct Output<F: Fn()> {
     icon_size: i32,
     icons_sent: HashSet<String>,
     forget: Arc<AtomicBool>,
+    apartment: Option<leanshell_platform_win::ComApartment>,
 }
 
 impl<F: Fn()> Output<F> {
@@ -385,11 +386,14 @@ impl<F: Fn()> Output<F> {
         if self.forget.swap(false, Ordering::AcqRel) {
             self.icons_sent.retain(|key| !is_per_file_icon(key));
         }
-        let missing: Vec<(String, String)> = hits
-            .iter()
-            .filter(|hit| !self.icons_sent.contains(&hit.icon_key))
-            .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
-            .collect();
+        let missing: Vec<(String, String)> = if self.apartment.is_some() {
+            hits.iter()
+                .filter(|hit| !self.icons_sent.contains(&hit.icon_key))
+                .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sent = self.results.send(FileResults {
             request: Arc::clone(request),
             hits: Some(hits),

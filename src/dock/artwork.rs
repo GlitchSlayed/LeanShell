@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 type Key = (String, i32);
@@ -35,11 +34,11 @@ impl Artwork {
             if std::thread::Builder::new()
                 .name("dock icons".into())
                 .spawn(move || {
-                    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                    let apartment = leanshell_platform_win::ComApartment::sta().ok();
                     for (key, path) in requests {
-                        let pixels = initialized
-                            .then(|| super::tray::app_pixels(&path, key.1))
-                            .flatten()
+                        let pixels = apartment
+                            .as_ref()
+                            .and_then(|_| super::tray::app_pixels(&path, key.1))
                             .map(Arc::new);
                         if replies.send((key, pixels)).is_err() {
                             break;
@@ -48,11 +47,6 @@ impl Artwork {
                             unsafe {
                                 let _ = PostMessageW(Some(HWND(window as _)), super::WM_ARTWORK, WPARAM(0), LPARAM(0));
                             }
-                        }
-                    }
-                    if initialized {
-                        unsafe {
-                            CoUninitialize();
                         }
                     }
                 })

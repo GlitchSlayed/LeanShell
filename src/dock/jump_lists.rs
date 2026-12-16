@@ -120,9 +120,9 @@ fn worker() -> Option<&'static Mutex<Sender<Request>>> {
 /// Reads on one STA thread that keeps COM and the shell loaded. Only the
 /// latest request is read; older ones were for an app the pointer has left.
 fn serve(requests: Receiver<Request>) {
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+    let Ok(_apartment) = leanshell_platform_win::ComApartment::sta() else {
         return;
-    }
+    };
     while let Ok(mut request) = requests.recv() {
         let mut replies: Vec<Sender<Vec<Section>>> = request.reply.take().into_iter().collect();
         while let Ok(mut newer) = requests.try_recv() {
@@ -536,9 +536,7 @@ mod tests {
     #[ignore]
     fn probe_real_jump_lists() {
         let root = std::env::var_os("WISP_JUMPLIST_PROBE_APPDATA").expect("explicit probe root");
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-        }
+        let _apartment = leanshell_platform_win::ComApartment::sta().unwrap();
         for id in [
             "Microsoft.VisualStudioCode",
             "com.t3tools.t3code",
@@ -611,9 +609,6 @@ mod tests {
             "Local format probe: {valid} recognized, {rejected} rejected, {:?}",
             start.elapsed()
         );
-        unsafe {
-            CoUninitialize();
-        }
     }
 
     #[test]

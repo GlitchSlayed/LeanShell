@@ -54,9 +54,13 @@ impl Indexer {
 }
 
 fn worker(requests: Receiver<()>, events: Sender<IndexEvent>, icon_size: i32, notify: impl Fn()) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _apartment = match leanshell_platform_win::ComApartment::sta() {
+        Ok(apartment) => apartment,
+        Err(error) => {
+            eprintln!("could not initialize the app indexer: {error}");
+            return;
+        }
+    };
     let mut icons_loaded = HashSet::new();
     while requests.recv().is_ok() {
         // One scan handles all pending requests.
@@ -410,8 +414,9 @@ mod tests {
 
     #[test]
     fn test_enumerate_apps_finds_apps() {
+        let _apartment = leanshell_platform_win::ComApartment::sta().expect("app indexer COM apartment");
+        // SAFETY: The test holds its STA guard until the shell items drop.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let apps = enumerate_apps().expect("failed to enumerate apps");
             assert!(!apps.is_empty(), "expected to find apps in shell:AppsFolder");
         }

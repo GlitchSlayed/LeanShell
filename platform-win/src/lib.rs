@@ -3,6 +3,7 @@
 //! Encapsulates HWND window management, AppBar registration, DWM backdrop composition,
 //! keyboard hooks, and notification-area tray hosting.
 
+mod apartment;
 pub mod appbar;
 pub mod backdrop;
 pub mod hook;
@@ -14,6 +15,7 @@ pub mod shell_menu;
 pub mod window_hook;
 pub mod wm;
 
+pub use apartment::ComApartment;
 pub use appbar::AppBar;
 pub use backdrop::apply_backdrop;
 pub use hook::{ShellChord, WM_SHELL_CHORD, WinKeyHook, WinKeyTracker};
