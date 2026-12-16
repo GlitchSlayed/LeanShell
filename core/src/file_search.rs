@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::FileHit;
 use crate::search::{NameMatcher, TopMatches, utf16_ranges};
@@ -44,9 +45,31 @@ pub struct FileRequest {
     pub everything: bool,
 }
 
+/// An immutable request and a one-way cancellation flag in the same allocation.
+/// The provider and both of its replies share this ticket with the launcher.
+#[derive(Debug)]
+pub struct SearchTicket {
+    pub params: FileRequest,
+    cancelled: AtomicBool,
+}
+
+impl SearchTicket {
+    /// A work-saving hint, not a publication barrier. The launcher always
+    /// compares ticket identity on receipt, including after cancellation.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub struct ActiveSearch {
-    current: Option<Arc<FileRequest>>,
+    current: Option<Arc<SearchTicket>>,
+}
+
+impl Drop for ActiveSearch {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl ActiveSearch {
@@ -58,30 +81,36 @@ impl ActiveSearch {
         limit: usize,
         exclude: &[String],
         everything: bool,
-    ) -> Option<Arc<FileRequest>> {
-        let previous = self.current.as_ref();
+    ) -> Option<Arc<SearchTicket>> {
+        let previous = self.current.as_ref().map(|ticket| &ticket.params);
         let same_exclusions = previous.filter(|p| p.exclude.as_ref() == exclude);
         if same_exclusions.is_some_and(|p| p.query == query && p.limit == limit && p.everything == everything) {
             return None;
         }
-        let request = Arc::new(FileRequest {
-            query: query.into(),
-            limit,
-            exclude: same_exclusions.map_or_else(|| Arc::from(exclude), |p| Arc::clone(&p.exclude)),
-            everything,
+        let request = Arc::new(SearchTicket {
+            params: FileRequest {
+                query: query.into(),
+                limit,
+                exclude: same_exclusions.map_or_else(|| Arc::from(exclude), |p| Arc::clone(&p.exclude)),
+                everything,
+            },
+            cancelled: AtomicBool::new(false),
         });
+        self.clear();
         self.current = Some(Arc::clone(&request));
         Some(request)
     }
 
     /// Each outstanding response holds a strong reference, so its identity cannot
     /// be reused for a different request even after the visible query is cleared.
-    pub fn accepts(&self, request: &Arc<FileRequest>) -> bool {
+    pub fn accepts(&self, request: &Arc<SearchTicket>) -> bool {
         self.current.as_ref().is_some_and(|p| Arc::ptr_eq(p, request))
     }
 
     pub fn clear(&mut self) {
-        self.current = None;
+        if let Some(old) = self.current.take() {
+            old.cancelled.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -380,6 +409,22 @@ mod tests {
     }
 
     #[test]
+    fn repeated_requests_survive_but_replaced_cleared_and_dropped_work_stops() {
+        let mut active = ActiveSearch::default();
+        let first = active.begin("notes", 5, &[], false).unwrap();
+        assert!(active.begin("notes", 5, &[], false).is_none());
+        assert!(!first.cancelled());
+        let second = active.begin("notes", 30, &[], false).unwrap();
+        assert!(first.cancelled());
+        assert!(!second.cancelled());
+        active.clear();
+        assert!(second.cancelled());
+        let last = active.begin("notes", 30, &[], false).unwrap();
+        drop(active);
+        assert!(last.cancelled());
+    }
+
+    #[test]
     fn old_results_cannot_reappear_after_retyping_the_same_text() {
         let mut search = ActiveSearch::default();
         let first = search.begin("invoice", 5, &[], true).unwrap();
@@ -405,12 +450,12 @@ mod tests {
         let mixed = search.begin("notes", 5, &exclusions, true).unwrap();
         let only = search.begin("notes", 30, &exclusions, true).unwrap();
         assert!(!search.accepts(&mixed));
-        assert!(Arc::ptr_eq(&mixed.exclude, &only.exclude));
+        assert!(Arc::ptr_eq(&mixed.params.exclude, &only.params.exclude));
         let native = search.begin("notes", 30, &exclusions, false).unwrap();
         assert!(!search.accepts(&only));
         let changed = search.begin("notes", 30, &[], false).unwrap();
         assert!(!search.accepts(&native));
         assert!(search.accepts(&changed));
-        assert!(changed.exclude.is_empty());
+        assert!(changed.params.exclude.is_empty());
     }
 }

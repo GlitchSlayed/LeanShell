@@ -36,3 +36,9 @@ Measured separately on 2026-12-16, x86-64 Linux, pinned Rust 1.99.1. The [portab
 | 500 | 30 | 251.04 | 57.02 | 297.56 → 70.15 | `1fae3619e646334c` |
 
 Build each revision with `cargo build --locked --release -p leanshell-core --example file_search_bench`. Run the two binaries in the same six alternating pairs as above. Each group has five warmups and 51 timed batches of eight queries, using one synthetic provider pass and the default exclusion list. The p95 column is the median of the six runs' nearest-rank p95 **batch means**. Each per-query time is a batch mean; the median columns aggregate the six run medians. Fingerprints include complete ordered names, paths, file/folder flags, icon keys and UTF-16 highlight ranges. All four matched in every pair. Multiple passes, partial rows and profile boundaries are covered separately by `cargo test --locked -p leanshell-core file_search::tests`.
+
+## Offline-provider regression check
+
+When the index is unavailable, the worker previously sent an empty result and still waited for the 80 ms second-pass debounce before scanning profile folders. In a Linux simulation of the worker's control flow, the index stub always failed to open and a temporary profile contained one matching file. The median of seven requests was 80.47 ms before and 0.055 ms after the change. This is a check that the **artificial wait is no longer on the offline path**, not a prediction of Windows or real-drive search latency. The normal second pass still waits for typing to pause when an index session exists.
+
+For a Windows check use a disposable guest where the index is already unavailable, without changing services. Verify a unique test document appears in a file-only query, a no-match query clears the waiting row, and erasing a query while scanning doesn't bring back stale results. The [fallback tests](../src/files/fallback.rs) use temporary folders only.

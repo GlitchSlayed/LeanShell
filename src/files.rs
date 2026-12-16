@@ -9,16 +9,17 @@
 
 #[path = "files/everything.rs"]
 mod everything;
+#[path = "files/fallback.rs"]
+mod fallback;
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 pub use leanshell_core::FileHit;
-use leanshell_core::file_search::{CANDIDATES, FileRequest, Row, USER_FOLDERS, rank};
+use leanshell_core::file_search::{CANDIDATES, Row, SearchTicket, rank};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Search::*;
@@ -46,14 +47,14 @@ const REOPEN_AFTER: Duration = Duration::from_secs(30);
 /// had to load. Icon loading takes longer than the query. An index query can
 /// send its results twice: the hits of its first pass, then all hits.
 pub struct FileResults {
-    pub request: Arc<FileRequest>,
+    pub request: Arc<SearchTicket>,
     /// `None` in the message that carries only icons.
     pub hits: Option<Vec<FileHit>>,
     /// Icons the UI has not received before, by icon key.
     pub icons: Vec<(String, Arc<IconPixels>)>,
 }
 
-type Request = Arc<FileRequest>;
+type Request = Arc<SearchTicket>;
 
 /// What the worker waits for: the next query, or Everything's reply.
 enum Message {
@@ -138,7 +139,11 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
         // Only the latest query matters.
         let Ok(newest) = newer(&messages) else { return };
         let request = newest.unwrap_or(request);
-        let words = words(&request.query);
+        if request.cancelled() {
+            next = next_request(&messages);
+            continue;
+        }
+        let words = words(&request.params.query);
         if words.is_empty() {
             if !output.send(&request, Vec::new()) {
                 return;
@@ -147,7 +152,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             continue;
         }
 
-        if request.everything {
+        if request.params.everything {
             match ask_everything(
                 &mut everything,
                 &mut spawn_failed_at,
@@ -158,7 +163,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             ) {
                 // No rows can mean Everything doesn't cover the drive; the index may.
                 Waited::Rows(rows) if !rows.is_empty() => {
-                    let hits = rank(&[rows], &request, &profile, &mut matcher);
+                    let hits = rank(&[rows], &request.params, &profile, &mut matcher);
                     match newer(&messages) {
                         Ok(None) => {}
                         Ok(newest) => {
@@ -167,11 +172,15 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                         }
                         Err(Stop) => return,
                     }
-                    if !output.send(&request, hits) {
-                        return;
+                    // A provider may have returned only excluded or unusable
+                    // rows. Give the native index a chance before reporting none.
+                    if !hits.is_empty() {
+                        if !output.send(&request, hits) {
+                            return;
+                        }
+                        next = next_request(&messages);
+                        continue;
                     }
-                    next = next_request(&messages);
-                    continue;
                 }
                 Waited::Newer(newest) => {
                     next = Some(newest);
@@ -182,6 +191,10 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             }
         }
 
+        if request.cancelled() {
+            next = next_request(&messages);
+            continue;
+        }
         if index.is_none() && failed_at.is_none_or(|t| t.elapsed() > REOPEN_AFTER) {
             match unsafe { Index::open() } {
                 Ok(opened) => index = Some(opened),
@@ -196,9 +209,15 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
         // earlier passes'. The later pass is the slow one.
         let mut passes = Vec::new();
         let mut shown: Option<Vec<String>> = None;
-        for sql in sql(&words) {
+        // Don't construct queries, send an empty first result or wait for a
+        // second pass when the index is unavailable. Start the fallback now.
+        let queries = if index.is_some() { sql(&words) } else { Vec::new() };
+        for sql in queries {
+            if request.cancelled() {
+                break;
+            }
             if let Some(shown) = &shown {
-                if shown.len() >= request.limit {
+                if shown.len() >= request.params.limit {
                     break;
                 }
                 // The slow pass can't be interrupted, so it waits until typing pauses.
@@ -211,12 +230,19 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                     Err(Stop) => return,
                 }
             }
+            if request.cancelled() {
+                break;
+            }
             let rows = fetch(&mut index, &sql);
-            if shown.is_some() && rows.is_empty() {
+            if index.is_none() {
+                failed_at = Some(Instant::now());
+                break;
+            }
+            if request.cancelled() || (shown.is_some() && rows.is_empty()) {
                 break;
             }
             passes.push(rows);
-            let hits = rank(&passes, &request, &profile, &mut matcher);
+            let hits = rank(&passes, &request.params, &profile, &mut matcher);
             let paths: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
             if shown.as_ref() == Some(&paths) {
                 continue;
@@ -236,19 +262,11 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             shown = Some(paths);
         }
 
-        // If index is down and produced no hits, fall back to direct user folders scan
-        if next.is_none() && shown.as_ref().is_none_or(|s| s.is_empty()) && index.is_none() {
-            let fallback_rows = fallback_scan(&request.query, &profile);
-            if !fallback_rows.is_empty() {
-                match newer(&messages) {
-                    Ok(None) => {}
-                    Ok(newest) => {
-                        next = newest;
-                        continue;
-                    }
-                    Err(Stop) => return,
-                }
-                let hits = rank(&[fallback_rows], &request, &profile, &mut matcher);
+        if next.is_none() && index.is_none() && shown.as_ref().is_none_or(Vec::is_empty) && !request.cancelled() {
+            let rows = fallback::scan(&request, &words, &profile);
+            if !request.cancelled() {
+                let hits = rank(&[rows], &request.params, &profile, &mut matcher);
+                // An empty final result must clear the launcher's waiting row.
                 if !output.send(&request, hits) {
                     return;
                 }
@@ -326,7 +344,7 @@ fn ask_everything(
     let Some(everything) = everything.as_mut() else {
         return Waited::Nothing;
     };
-    let Some((id, deadline)) = everything.ask(words, &request.exclude, EVERYTHING_CANDIDATES) else {
+    let Some((id, deadline)) = everything.ask(words, &request.params.exclude, EVERYTHING_CANDIDATES) else {
         return Waited::Nothing;
     };
     loop {
@@ -361,6 +379,9 @@ impl<F: Fn()> Output<F> {
     /// Sends `hits`, then the icons the UI doesn't have yet. False once the UI
     /// is gone.
     fn send(&mut self, request: &Request, hits: Vec<FileHit>) -> bool {
+        if request.cancelled() {
+            return true;
+        }
         if self.forget.swap(false, Ordering::AcqRel) {
             self.icons_sent.retain(|key| !is_per_file_icon(key));
         }
@@ -381,6 +402,10 @@ impl<F: Fn()> Output<F> {
 
         let mut icons = Vec::new();
         for (key, path) in missing {
+            if request.cancelled() {
+                // Still deliver already-loaded icons: the cache records them as sent.
+                break;
+            }
             if self.icons_sent.contains(&key) {
                 continue;
             }
@@ -402,37 +427,6 @@ impl<F: Fn()> Output<F> {
         }
         true
     }
-}
-
-/// Fallback file search across standard user folders when Windows Search service is disabled or unavailable.
-fn fallback_scan(query: &str, profile: &str) -> Vec<Row> {
-    if query.is_empty() || profile.is_empty() {
-        return Vec::new();
-    }
-    let query_lower = query.to_lowercase();
-    let mut rows = Vec::new();
-    let profile_path = Path::new(profile);
-    for folder in USER_FOLDERS {
-        let dir = profile_path.join(folder);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if let Ok(name) = entry.file_name().into_string()
-                    && name.to_lowercase().contains(&query_lower)
-                {
-                    let is_folder = entry.file_type().is_ok_and(|t| t.is_dir());
-                    rows.push(Row {
-                        path: entry.path().display().to_string(),
-                        name,
-                        is_folder,
-                    });
-                    if rows.len() >= CANDIDATES {
-                        return rows;
-                    }
-                }
-            }
-        }
-    }
-    rows
 }
 
 /// Runs one query. On failure, drops the index so the next query reopens it;
