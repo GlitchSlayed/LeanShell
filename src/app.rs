@@ -2611,12 +2611,20 @@ impl Launcher {
     /// Resolves the open surface against the latest state, keeping the focus
     /// on the same widget.
     fn update_surface(&mut self) {
+        let view_h = self.view_height();
         let Some(open) = &mut self.surface else {
             return;
         };
         let Some(spec) = self.surfaces.specs.get(open.index) else {
             return;
         };
+        // Follow a visible device across a reorder. If the user deliberately
+        // scrolled past it, leave the viewport where they put it.
+        let follow_radio = self.radios.wifi.is_some()
+            && open
+                .rects
+                .get(open.focus)
+                .is_some_and(|r| r.y >= open.scroll && r.bottom() <= open.scroll + view_h);
         let focused = open
             .widgets
             .get(open.focus)
@@ -2643,7 +2651,7 @@ impl Launcher {
                     open.stop = stop;
                 }
                 open.stop = open.stop.min(widget.stops().saturating_sub(1));
-                false
+                follow_radio
             }
             None => {
                 open.focus = surface::first_control(&open.widgets);
@@ -3002,7 +3010,12 @@ impl Launcher {
                 let _ = launch::open("ms-settings:bluetooth");
             }
         }
-        self.invalidate();
+        // Selection may reveal an editor or a pending state immediately;
+        // a repaint alone would reuse the rows from before the selection.
+        self.update_surface();
+        if matches!(self.radios.phase, Phase::Password(_)) {
+            self.scroll_surface_to_focus();
+        }
     }
 
     fn schedule_clock_tick(&self) {

@@ -100,13 +100,23 @@ pub enum Job {
 }
 
 impl Panel {
+    fn clear_selection(&mut self) {
+        self.password.fill(0);
+        self.password.clear();
+        self.phase = Phase::Idle;
+    }
+
     pub fn close(&mut self) {
         self.active.store(false, Ordering::Release);
         self.pending = None;
         self.wifi = None;
-        self.password.fill(0);
-        self.password.clear();
-        self.phase = Phase::Idle;
+        self.clear_selection();
+        self.on = false;
+        self.confirmed_on = false;
+        self.read = false;
+        self.networks = None;
+        self.devices.clear();
+        self.error = None;
         self.last = None;
         self.power = None;
         self.access = None;
@@ -116,12 +126,6 @@ impl Panel {
     pub fn open(&mut self, wifi: bool, hwnd: HWND, message: u32) {
         self.close();
         self.wifi = Some(wifi);
-        self.on = false;
-        self.confirmed_on = false;
-        self.read = false;
-        self.networks = None;
-        self.devices.clear();
-        self.error = None;
         self.start(Job::Scan, hwnd, message);
     }
     pub fn request_power(&mut self, on: bool, hwnd: HWND, message: u32) {
@@ -142,9 +146,7 @@ impl Panel {
         self.queued_power = Some(on);
         self.on = on;
         self.error = None;
-        self.password.fill(0);
-        self.password.clear();
-        self.phase = Phase::Idle;
+        self.clear_selection();
         if !on {
             self.networks = None;
             self.devices.clear();
@@ -252,7 +254,7 @@ impl Panel {
         if spawn.is_err() {
             self.pending = None;
             self.error = Some("Could not start the radio worker.".into());
-            self.phase = Phase::Idle;
+            self.clear_selection();
             self.fail_power();
         }
     }
@@ -278,7 +280,7 @@ impl Panel {
             }
             Err(_) => {
                 self.pending = None;
-                self.phase = Phase::Idle;
+                self.clear_selection();
                 self.error = Some("Radio worker stopped. Try again.".into());
                 self.fail_power();
                 return;
@@ -293,10 +295,12 @@ impl Panel {
         }
         self.power = None;
         self.on = reading.on;
-        if !self.on {
-            self.phase = Phase::Idle;
-            self.password.fill(0);
-            self.password.clear();
+        // Never leave an invisible editor active if its network vanishes.
+        let lost_target = matches!(&self.phase, Phase::Password(name)
+            if !reading.networks.as_ref().is_some_and(|networks|
+                networks.list.iter().any(|n| &n.name == name && n.secured && !n.connected)));
+        if !self.on || lost_target {
+            self.clear_selection();
         }
         self.networks = reading.networks;
         self.devices = reading.devices;
@@ -377,11 +381,13 @@ impl Panel {
                         "ms-settings:privacy-location",
                     ));
                 } else if networks.list.is_empty() {
-                    widgets.push(row(
+                    widgets.push(Widget::new(
                         "No networks found",
-                        "Try again in a moment".into(),
+                        "",
                         glyph,
-                        Command::RadioSelect("refresh".into()),
+                        Input::Info {
+                            value: "Checking again automatically".into(),
+                        },
                     ));
                 }
             }
@@ -441,19 +447,31 @@ impl Panel {
         if !wifi_view {
             widgets.push(link("Add device", "", "ms-settings:bluetooth"));
         }
-        for (i, widget) in widgets.iter_mut().enumerate() {
+        for widget in &mut widgets {
             widget.wide = true;
             widget.quiet = true;
-            if matches!(&self.phase, Phase::Password(name) if name == &widget.label) {
-                widget.editor = Some(format!(
-                    "Password  {}  \u{b7}  Enter to connect \u{b7} Esc to cancel",
-                    "\u{2022}".repeat(self.password.len())
-                ));
-            }
-            widget.id = if i == 0 {
-                "radio:power".into()
-            } else {
-                format!("radio:{}", widget.label)
+            // Names are presentation, not identity. Independent namespaces
+            // keep a network named "power" distinct from the radio switch.
+            widget.id = match &widget.input {
+                Input::Toggle { .. } => "radio:power".into(),
+                Input::Link {
+                    action: Action::Command(Command::RadioSelect(id)),
+                } if wifi_view => {
+                    if matches!(&self.phase, Phase::Password(name) if name == id) {
+                        widget.editor = Some(format!(
+                            "Password  {}  \u{b7}  Enter to connect \u{b7} Esc to cancel",
+                            "\u{2022}".repeat(self.password.len())
+                        ));
+                    }
+                    format!("radio:network:{id}")
+                }
+                Input::Link {
+                    action: Action::Command(Command::RadioSelect(id)),
+                } => format!("radio:device:{id}"),
+                Input::Link {
+                    action: Action::Open(target),
+                } => format!("radio:link:{target}"),
+                _ => format!("radio:info:{}", widget.label),
             };
         }
         let filter = leanshell_core::command::matching::TextFilter::new(filter);
@@ -598,6 +616,73 @@ mod tests {
         phase.finish(None);
         assert_eq!(phase, Phase::Idle);
     }
+    #[test]
+    fn equally_named_devices_keep_their_own_focus_after_reorder_and_rename() {
+        let mut panel = Panel::default();
+        panel.on = true;
+        panel.wifi = Some(false);
+        for id in ["one", "two"] {
+            panel.devices.push(bluetooth::Device {
+                id: id.into(),
+                name: "Headphones".into(),
+                connected: false,
+                battery: None,
+                container: None,
+                audio_id: None,
+            });
+        }
+        let before = panel.widgets("");
+        assert_ne!(before[1].id, before[2].id);
+        panel.devices.reverse();
+        panel.devices[0].name = "Studio".into();
+        let after = panel.widgets("");
+        assert_eq!(before[2].id, after[1].id);
+        assert_eq!(before[2].activate(0), after[1].activate(0));
+        assert_eq!(before[1].id, after[2].id);
+        panel.close();
+        assert!(panel.devices.is_empty());
+    }
+
+    #[test]
+    fn network_names_cannot_shadow_controls_or_capture_their_editor() {
+        let mut panel = Panel::default();
+        panel.wifi = Some(true);
+        panel.on = true;
+        panel.error = Some("Test".into());
+        panel.networks = Some(wifi::Networks {
+            list: ["power", "Wi-Fi", "Open settings", "refresh"]
+                .map(|name| wifi::Network {
+                    name: name.into(),
+                    ..network()
+                })
+                .to_vec(),
+            location_off: false,
+        });
+        panel.phase = Phase::Password("Wi-Fi".into());
+        let widgets = panel.widgets("");
+        assert_eq!(
+            widgets
+                .iter()
+                .map(|w| &w.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            widgets.len()
+        );
+        assert_eq!(widgets.iter().filter(|w| w.editor.is_some()).count(), 1);
+        assert!(widgets[2].editor.is_some());
+        assert_eq!(panel.widgets("unmatched").len(), 1);
+        panel.password = vec![65];
+        deliver(&mut panel, true, Ok(()));
+        assert_eq!(panel.phase, Phase::Idle);
+        assert!(panel.password.is_empty());
+        panel.networks = Some(wifi::Networks {
+            list: vec![],
+            location_off: false,
+        });
+        let empty = panel.widgets("");
+        assert!(empty[1].activate(0).is_none());
+    }
+
     #[test]
     fn password_is_masked_and_cleared_on_close() {
         let mut panel = Panel {
