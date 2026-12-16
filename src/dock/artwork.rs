@@ -10,23 +10,54 @@ type Key = (String, i32);
 type Request = (Key, u64, String);
 type Reply = (Key, u64, Option<Arc<IconPixels>>);
 type Worker = (mpsc::Sender<Request>, mpsc::Receiver<Reply>);
+const CACHE_LIMIT: usize = 4096;
+enum Entry {
+    Pending(u64),
+    Ready(Option<Arc<IconPixels>>),
+}
+
 #[derive(Default)]
 pub struct Artwork {
-    cache: HashMap<Key, Option<Arc<IconPixels>>>,
-    pending: HashMap<Key, u64>,
+    // Physical size first so pending, negative and warm hits all borrow the ID.
+    cache: HashMap<i32, HashMap<String, Entry>>,
     next_ticket: u64,
     worker: Option<Worker>,
-    /// Set while a WM_ARTWORK is on its way, so a batch of icons costs one relayout.
+    /// Set while a WM_ARTWORK is on its way, so a batch of icons costs one repaint.
     posted: Arc<AtomicBool>,
 }
 impl Artwork {
-    pub fn request(&mut self, hwnd: HWND, id: &str, path: Option<&str>, size: i32) -> Option<Arc<IconPixels>> {
-        let key = (id.to_owned(), size);
-        if let Some(pixels) = self.cache.get(&key) {
-            return pixels.clone();
+    pub fn get(&self, id: &str, size: i32) -> Option<&Arc<IconPixels>> {
+        match self.cache.get(&size)?.get(id)? {
+            Entry::Ready(pixels) => pixels.as_ref(),
+            Entry::Pending(_) => None,
         }
-        if self.pending.contains_key(&key) {
-            return None;
+    }
+
+    pub fn prepare<'a>(
+        &mut self,
+        hwnd: HWND,
+        size: i32,
+        visible: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
+    ) {
+        self.drain();
+        if self.cache.values().map(HashMap::len).sum::<usize>() >= CACHE_LIMIT {
+            // Keep the active page, including requests still in flight. Pruned
+            // replies cannot replace a new request because every ticket is unique.
+            let keep: HashSet<_> = visible.clone().map(|(id, _)| id).collect();
+            self.cache.retain(|&px, _| px == size);
+            if let Some(entries) = self.cache.get_mut(&size) {
+                entries.retain(|id, _| keep.contains(id.as_str()));
+            }
+        }
+        for (id, path) in visible {
+            self.request(hwnd, id, path, size);
+        }
+    }
+
+    fn request(&mut self, hwnd: HWND, id: &str, path: Option<&str>, size: i32) {
+        let entries = self.cache.entry(size).or_default();
+        if entries.contains_key(id) {
+            return;
         }
         if self.worker.is_none() {
             let (send, requests) = mpsc::channel::<Request>();
@@ -59,33 +90,37 @@ impl Artwork {
                 })
                 .is_err()
             {
-                self.cache.insert(key, None);
-                return None;
+                entries.insert(id.to_owned(), Entry::Ready(None));
+                return;
             }
             self.worker = Some((send, receive));
         }
         let Some((send, _)) = &self.worker else {
-            return None;
+            return;
         };
         let target_path = path
             .map(str::to_owned)
             .unwrap_or_else(|| format!("shell:AppsFolder\\{id}"));
         self.next_ticket = self.next_ticket.wrapping_add(1);
-        if send.send((key.clone(), self.next_ticket, target_path)).is_ok() {
-            self.pending.insert(key, self.next_ticket);
+        let ticket = self.next_ticket;
+        let state = if send.send(((id.to_owned(), size), ticket, target_path)).is_ok() {
+            Entry::Pending(ticket)
         } else {
-            self.cache.insert(key, None);
-        }
-        None
+            Entry::Ready(None)
+        };
+        entries.insert(id.to_owned(), state);
     }
 
     pub fn retire(&mut self, ids: &[String]) {
         if ids.is_empty() {
             return;
         }
-        let retired: HashSet<_> = ids.iter().map(String::as_str).collect();
-        self.cache.retain(|(id, _), _| !retired.contains(id.as_str()));
-        self.pending.retain(|(id, _), _| !retired.contains(id.as_str()));
+        self.cache.retain(|_, entries| {
+            for id in ids {
+                entries.remove(id);
+            }
+            !entries.is_empty()
+        });
     }
 
     pub fn drain(&mut self) {
@@ -95,15 +130,12 @@ impl Artwork {
             while let Ok((key, ticket, pixels)) = replies.try_recv() {
                 // A replaced app can reuse the same ID and size while its old
                 // artwork is still loading. Never apply the obsolete reply.
-                if self.pending.get(&key) != Some(&ticket) {
-                    continue;
+                let (id, size) = key;
+                if let Some(entry) = self.cache.get_mut(&size).and_then(|entries| entries.get_mut(&id))
+                    && matches!(entry, Entry::Pending(active) if *active == ticket)
+                {
+                    *entry = Entry::Ready(pixels);
                 }
-                self.pending.remove(&key);
-                // Keep a bounded set of sizes when repeatedly switching monitors.
-                if self.cache.len() >= 4096 {
-                    self.cache.clear();
-                }
-                self.cache.insert(key, pixels);
             }
         }
     }
@@ -117,33 +149,73 @@ mod tests {
         let (send, requests) = mpsc::channel();
         let (replies, receive) = mpsc::channel();
         artwork.worker = Some((send, receive));
-        artwork.cache.insert(("app".into(), 48), None);
-        artwork.cache.insert(("keep".into(), 32), None);
+        artwork
+            .cache
+            .entry(48)
+            .or_default()
+            .insert("app".into(), Entry::Ready(None));
+        artwork
+            .cache
+            .entry(32)
+            .or_default()
+            .insert("keep".into(), Entry::Ready(None));
         artwork.request(HWND::default(), "app", Some("old"), 32);
         let (key, old, _) = requests.try_recv().unwrap();
         artwork.retire(&["app".into()]);
-        assert!(!artwork.cache.contains_key(&("app".into(), 48)));
-        assert!(artwork.cache.contains_key(&("keep".into(), 32)));
+        assert!(!artwork.cache.contains_key(&48));
+        assert!(artwork.cache[&32].contains_key("keep"));
         artwork.request(HWND::default(), "app", Some("new"), 32);
         let (_, new, _) = requests.try_recv().unwrap();
         assert_ne!(new, old);
         replies.send((key.clone(), old, None)).unwrap();
         artwork.drain();
-        assert!(!artwork.cache.contains_key(&key));
-        assert_eq!(artwork.pending.get(&key), Some(&new));
-        replies.send((key.clone(), new, None)).unwrap();
+        assert!(matches!(artwork.cache[&32]["app"], Entry::Pending(ticket) if ticket == new));
+        replies.send((key, new, None)).unwrap();
         artwork.drain();
-        assert!(artwork.cache.contains_key(&key));
-        assert!(artwork.pending.is_empty());
+        assert!(matches!(artwork.cache[&32]["app"], Entry::Ready(None)));
+    }
+
+    #[test]
+    fn scrolling_only_loads_new_slots_and_monitor_changes_use_a_different_size() {
+        let mut artwork = Artwork::default();
+        let (send, requests) = mpsc::channel();
+        let (replies, receive) = mpsc::channel();
+        artwork.worker = Some((send, receive));
+        let apps = [("a", None), ("b", None), ("c", None)];
+        let hwnd = HWND::default();
+        artwork.prepare(hwnd, 32, apps[..2].iter().copied());
+        artwork.prepare(hwnd, 32, apps[1..].iter().copied());
+        let keys: Vec<_> = requests.try_iter().collect();
+        assert_eq!(keys.len(), 3);
+        for (key, ticket, _) in keys {
+            replies.send((key, ticket, None)).unwrap();
+        }
+        artwork.prepare(hwnd, 32, apps[..2].iter().copied());
+        assert_eq!(requests.try_iter().count(), 0);
+        artwork.prepare(hwnd, 48, apps[..2].iter().copied());
+        assert_eq!(requests.try_iter().count(), 2);
+
+        let stale = artwork.cache.entry(24).or_default();
+        for n in 0..CACHE_LIMIT {
+            stale.insert(n.to_string(), Entry::Ready(None));
+        }
+        artwork.prepare(hwnd, 48, apps[..2].iter().copied());
+        assert_eq!(requests.try_iter().count(), 0);
+        assert_eq!(artwork.cache.len(), 1);
+        assert_eq!(artwork.cache[&48].len(), 2);
     }
 
     #[test]
     fn failed_sizes_are_cached_separately() {
         let mut artwork = Artwork::default();
-        artwork.cache.insert(("app".into(), 32), None);
-        assert!(artwork.cache.contains_key(&("app".into(), 32)));
-        assert!(!artwork.cache.contains_key(&("app".into(), 48)));
-        assert!(artwork.request(HWND::default(), "app", Some("missing"), 32).is_none());
+        artwork
+            .cache
+            .entry(32)
+            .or_default()
+            .insert("app".into(), Entry::Ready(None));
+        assert!(artwork.cache[&32].contains_key("app"));
+        assert!(!artwork.cache.contains_key(&48));
+        artwork.request(HWND::default(), "app", Some("missing"), 32);
         assert!(artwork.worker.is_none());
     }
 }

@@ -15,6 +15,16 @@ fn write_key(key: &mut String, exe: &str) {
     }
 }
 
+/// Reuse a caller's key buffer while painting executable fallback icons.
+pub fn executable_icon<'a, T>(
+    icons: &'a HashMap<String, T>,
+    scratch: &mut String,
+    exe: &str,
+) -> Option<(&'a String, &'a T)> {
+    write_key(scratch, exe);
+    icons.get_key_value(scratch)
+}
+
 pub fn executable_key(exe: &str) -> Option<String> {
     if exe.is_empty() {
         return None;
@@ -114,6 +124,19 @@ mod tests {
         for path in [r"C:\Apps\Code.exe", r"D:\ファイル\İ.example", "ΣΟΣ", "🔥.exe"] {
             assert_eq!(executable_key(path), Some(format!("exe:{}", path.to_lowercase())));
         }
+    }
+
+    #[test]
+    fn fallback_key_is_borrowed_and_reused_between_frames() {
+        let mut scratch = String::with_capacity(128);
+        let icons = HashMap::from([("exe:editor.exe".to_owned(), 32), ("exe:σoς".to_owned(), 48)]);
+        for (name, size) in [("EDITOR.EXE", 32), ("ΣOΣ", 48)] {
+            let (key, value) = executable_icon(&icons, &mut scratch, name).unwrap();
+            assert_eq!(key, &scratch);
+            assert_eq!(*value, size);
+            assert_eq!(scratch.capacity(), 128);
+        }
+        assert_eq!(executable_icon(&icons, &mut scratch, "gone.exe"), None);
     }
 
     #[test]

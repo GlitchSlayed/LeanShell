@@ -22,10 +22,17 @@ use super::logic::{ICON_CENTER_Y, INDICATOR_TOP, TILE_BOTTOM, TILE_RADIUS, TILE_
 const UPPER: (f32, f32) = (8.0, 29.0);
 const LOWER: (f32, f32) = (28.0, 48.0);
 
+struct CachedIcon {
+    source: Arc<IconPixels>,
+    bitmap: ID2D1Bitmap,
+    visible: bool,
+}
+
 struct Target {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
-    bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
+    bitmaps: HashMap<String, CachedIcon>,
+    exe_key: String,
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
     size: D2D_SIZE_U,
@@ -118,6 +125,7 @@ pub struct Frame<'a> {
     pub palette: &'a Palette,
     pub items: &'a [Item],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
+    pub artwork: &'a super::artwork::Artwork,
     pub hover: Option<usize>,
     pub hover_levels: &'a [f32],
     pub app_icon_size: f32,
@@ -195,6 +203,21 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 }
 
 impl Frame<'_> {
+    /// Never overwrite the fallback with another monitor's scaled icon.
+    fn icon<'a>(
+        &'a self,
+        item: &'a Item,
+        size: i32,
+        scratch: &mut String,
+    ) -> Option<(&'a String, &'a Arc<IconPixels>)> {
+        let id = &item.app.id;
+        self.artwork
+            .get(id, size)
+            .map(|pixels| (id, pixels))
+            .or_else(|| self.icons.get_key_value(id))
+            .or_else(|| leanshell_core::icons::executable_icon(self.icons, scratch, item.app.path.as_deref()?))
+    }
+
     fn count(&self) -> usize {
         self.items.len().saturating_sub(self.scroll).min(self.capacity)
     }
@@ -245,6 +268,7 @@ impl Renderer {
                     rt: rt.clone(),
                     brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                     bitmaps: HashMap::new(),
+                    exe_key: String::new(),
                     tray: HashMap::new(),
                     size: D2D_SIZE_U::default(),
                 });
@@ -529,6 +553,7 @@ impl Renderer {
                         brush: rt.CreateSolidColorBrush(&palette.text, None)?,
                         rt,
                         bitmaps: HashMap::new(),
+                        exe_key: String::new(),
                         tray: HashMap::new(),
                         size,
                     })
@@ -710,7 +735,6 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let Frame {
             palette: p,
             items,
-            icons,
             hover,
             app_icon_size,
             scroll,
@@ -726,7 +750,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             );
         }
         let foreground = GetForegroundWindow().0 as isize;
-        target.bitmaps.retain(|key, _| icons.contains_key(key));
+        let size = logic::icon_pixels(frame.dpi, *app_icon_size);
         for index in frame.layout.first_slot()..=running {
             let pos = frame.layout.left(index, frame.layout_scale);
             let slot = logic::slot(frame.layout_scale);
@@ -776,14 +800,11 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
-            let icon = icons.get_key_value(&item.app.id).or_else(|| {
-                item.app
-                    .path
-                    .as_ref()
-                    .and_then(|path| icons.get_key_value(&format!("exe:{}", path.to_lowercase())))
-            });
-            if let Some((key, pixels)) = icon {
-                let stale = target.bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels));
+            if let Some((key, pixels)) = frame.icon(item, size, &mut target.exe_key) {
+                let stale = target
+                    .bitmaps
+                    .get(key)
+                    .is_none_or(|old| !Arc::ptr_eq(&old.source, pixels));
                 if stale {
                     let bitmap = target.rt.CreateBitmap(
                         D2D_SIZE_U {
@@ -801,10 +822,21 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             dpiY: 96.0,
                         },
                     )?;
-                    target.bitmaps.insert(key.clone(), (pixels.clone(), bitmap));
+                    target.bitmaps.insert(
+                        key.clone(),
+                        CachedIcon {
+                            source: pixels.clone(),
+                            bitmap,
+                            visible: true,
+                        },
+                    );
                 }
+                let Some(cached) = target.bitmaps.get_mut(key) else {
+                    continue;
+                };
+                cached.visible = true;
                 target.rt.DrawBitmap(
-                    &target.bitmaps[key].1,
+                    &cached.bitmap,
                     Some(&icon_rect),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -860,6 +892,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
             }
         }
+        // The worker owns reusable CPU artwork. Do not retain GPU resources
+        // for every app a user has scrolled past during the session.
+        target.bitmaps.retain(|_, cached| std::mem::take(&mut cached.visible));
         Ok(())
     }
 }

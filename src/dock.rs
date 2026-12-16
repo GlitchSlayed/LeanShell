@@ -942,6 +942,7 @@ impl State {
             renderer,
             items,
             icons,
+            artwork,
             palette,
             dpi,
             hover,
@@ -962,6 +963,7 @@ impl State {
             palette,
             items,
             icons,
+            artwork,
             hover: *hover,
             hover_levels,
             app_icon_size: *app_icon_size,
@@ -1598,6 +1600,17 @@ impl State {
         }
     }
 
+    fn prepare_visible_artwork(&mut self) {
+        let size = logic::icon_pixels(self.dpi, self.app_icon_size);
+        let visible = self
+            .items
+            .iter()
+            .skip(self.scroll)
+            .take(self.capacity)
+            .map(|item| (item.app.id.as_str(), item.app.path.as_deref()));
+        self.artwork.prepare(self.hwnd, size, visible);
+    }
+
     fn place(&mut self) {
         let previous = (
             self.dpi,
@@ -1660,19 +1673,6 @@ impl State {
                     .collect();
                 (self.tray, self.inline, self.hidden) = tray::update(Vec::new(), icons, size);
             }
-            let size = logic::icon_pixels(self.dpi, self.app_icon_size);
-            self.artwork.drain();
-            for item in &self.items {
-                if let Some(pixels) = self
-                    .artwork
-                    .request(self.hwnd, &item.app.id, item.app.path.as_deref(), size)
-                {
-                    if self.icons.len() >= 4096 {
-                        self.icons.clear();
-                    }
-                    self.icons.insert(item.app.id.clone(), pixels);
-                }
-            }
             let parts = self.parts();
             let layout_scale = logic::layout_scale(self.app_icon_size);
             // For vertical panels (Left/Right) the main axis is height; for horizontal
@@ -1688,6 +1688,7 @@ impl State {
             self.capacity =
                 logic::capacity_from_span(mon_span, scale, layout_scale, logic::status_width(&parts), has_divider);
             self.scroll = self.scroll.min(self.items.len().saturating_sub(self.capacity));
+            self.prepare_visible_artwork();
             let height = (logic::height(layout_scale) * scale).round() as i32;
             let margin = (logic::margin(layout_scale) * scale).round() as i32;
             let (x, y, width, height, radius) = if self.display_mode == DisplayMode::Panel {
@@ -3125,8 +3126,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 WM_ARTWORK => {
+                    // Artwork never changes geometry or the selected monitor.
                     s.artwork.drain();
-                    s.place();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
@@ -3309,12 +3310,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         s.wheel_desktops(delta.into());
                         return LRESULT(0);
                     }
+                    let previous = s.scroll;
                     s.scroll = if delta < 0 {
                         (s.scroll + 1).min(s.items.len().saturating_sub(s.capacity))
                     } else {
                         s.scroll.saturating_sub(1)
                     };
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if s.scroll != previous {
+                        s.prepare_visible_artwork();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     return LRESULT(0);
                 }
                 WM_MOUSEHWHEEL => {
