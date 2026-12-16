@@ -15,14 +15,9 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, Interface, PWSTR, Result};
 
-pub use leanshell_core::AppEntry;
-
-/// Premultiplied BGRA pixels.
-pub struct IconPixels {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-}
+use leanshell_core::icons::pixels;
+pub use leanshell_core::{AppEntry, IconPixels};
+use windows::core::Owned;
 
 pub enum IndexEvent {
     Apps(AppSnapshot),
@@ -342,29 +337,44 @@ fn known_folder_path(guid: &windows::core::GUID) -> Option<String> {
 }
 
 pub(crate) unsafe fn load_icon(item: &IShellItem, size: i32) -> Option<IconPixels> {
+    pixels::byte_len(size, size)?;
+    // SAFETY: the caller holds a live shell item in its COM apartment.
+    // GetImage returns an owned HBITMAP, not selected into any DC.
     unsafe {
         let factory: IShellItemImageFactory = item.cast().ok()?;
         let bitmap = factory
             .GetImage(windows::Win32::Foundation::SIZE { cx: size, cy: size }, SIIGBF_ICONONLY)
             .ok()?;
-        let pixels = bitmap_pixels(bitmap);
-        let _ = DeleteObject(bitmap.into());
-        pixels
+        let bitmap = Owned::new(bitmap);
+        bitmap_pixels(*bitmap)
+    }
+}
+
+struct ScreenDc(HDC);
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        // SAFETY: acquired by GetDC(None) in this thread, never transferred.
+        unsafe {
+            ReleaseDC(None, self.0);
+        }
     }
 }
 
 unsafe fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconPixels> {
+    // SAFETY: bitmap is owned, alive and unselected. Both output buffers
+    // have room for their complete structures or the requested 32-bit rows.
     unsafe {
         let mut info = BITMAP::default();
         if GetObjectW(
             bitmap.into(),
             size_of::<BITMAP>() as i32,
             Some((&mut info as *mut BITMAP).cast()),
-        ) == 0
+        ) != size_of::<BITMAP>() as i32
         {
             return None;
         }
-        let (width, height) = (info.bmWidth, info.bmHeight.abs());
+        let (width, height) = (info.bmWidth, info.bmHeight.checked_abs()?);
+        let length = pixels::byte_len(width, height)?;
         let mut header = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -377,10 +387,14 @@ unsafe fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconPixels> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let mut bgra = vec![0u8; length];
         let dc = GetDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let dc = ScreenDc(dc);
         let lines = GetDIBits(
-            dc,
+            dc.0,
             bitmap,
             0,
             height as u32,
@@ -388,29 +402,8 @@ unsafe fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconPixels> {
             &mut header,
             DIB_RGB_COLORS,
         );
-        ReleaseDC(None, dc);
-        if lines == 0 {
-            return None;
-        }
-
-        let (pixels, _) = bgra.as_chunks_mut::<4>();
-        if pixels.iter().all(|p| p[3] == 0) {
-            // Icons without an alpha channel would be invisible unless made opaque.
-            pixels.iter_mut().for_each(|p| p[3] = 255);
-        } else if pixels.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
-            // Direct2D needs premultiplied alpha for these icons.
-            for p in pixels.iter_mut() {
-                let a = p[3] as u32;
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * a + 127) / 255) as u8;
-                }
-            }
-        }
-        Some(IconPixels {
-            width: width as u32,
-            height: height as u32,
-            bgra,
-        })
+        drop(dc);
+        pixels::from_shell(width, height, lines, bgra)
     }
 }
 

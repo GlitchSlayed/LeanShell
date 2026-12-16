@@ -8,8 +8,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetIconInfo, HICON, ICONINFO};
 
 use super::logic;
-use crate::indexer::IconPixels;
 use crate::tray_host::{Icon, Key};
+use leanshell_core::{IconPixels, icons::pixels};
+use windows::core::Owned;
 
 /// An icon the dock shows, with its pixels at the dock's DPI.
 pub struct Shown {
@@ -88,126 +89,66 @@ pub fn icon_size(dpi: u32) -> i32 {
 /// because `DrawIconEx` scales with nearest-neighbor and makes tray icons
 /// look pixelated.
 pub fn icon_pixels(icon: HICON, size: i32) -> Option<IconPixels> {
+    pixels::byte_len(size, size)?;
     let native = native_size(icon)
         .filter(|&native| native > 0)
         .map_or(size, |native| native.min(MAX_NATIVE.max(size)));
     let black = draw_on(icon, native, 0x00)?;
     let white = draw_on(icon, native, 0xFF)?;
-    let mut bgra = vec![0u8; black.len()];
-    let (out, _) = bgra.as_chunks_mut::<4>();
-    let (black, _) = black.as_chunks::<4>();
-    let (white, _) = white.as_chunks::<4>();
-    for ((out, b), w) in out.iter_mut().zip(black).zip(white) {
-        // On black a pixel is its premultiplied color; white adds 1 - alpha.
-        let alpha = 255 - (0..3).map(|c| w[c].saturating_sub(b[c])).max().unwrap_or(0);
-        for c in 0..3 {
-            out[c] = b[c].min(alpha);
-        }
-        out[3] = alpha;
-    }
-    if out.iter().all(|p| p[3] == 0) {
-        return None;
-    }
-    let source = IconPixels {
-        width: native as u32,
-        height: native as u32,
-        bgra,
-    };
-    Some(if native == size {
-        source
-    } else {
-        resample(&source, size.max(1) as u32)
-    })
+    pixels::resample(pixels::from_coverage(native, black, &white)?, size)
 }
 
 /// The pixel size of the icon's own bitmap, before any drawing scales it.
 fn native_size(icon: HICON) -> Option<i32> {
+    // SAFETY: the tray retains the icon through this call. GetIconInfo
+    // transfers ownership of each non-null bitmap; neither is selected.
     unsafe {
         let mut info = ICONINFO::default();
         if GetIconInfo(icon, &mut info).is_err() {
             return None;
         }
         // A monochrome icon has only a mask, twice as tall as the icon.
-        let monochrome = info.hbmColor.is_invalid();
-        let bitmap = if monochrome { info.hbmMask } else { info.hbmColor };
+        let color = Owned::new(info.hbmColor);
+        let mask = Owned::new(info.hbmMask);
+        let monochrome = color.is_invalid();
+        let bitmap = if monochrome { *mask } else { *color };
         let mut bm = BITMAP::default();
         let measured = GetObjectW(
             bitmap.into(),
             size_of::<BITMAP>() as i32,
             Some((&mut bm as *mut BITMAP).cast()),
-        ) != 0;
-        let _ = DeleteObject(info.hbmColor.into());
-        let _ = DeleteObject(info.hbmMask.into());
+        ) == size_of::<BITMAP>() as i32;
         let height = if monochrome { bm.bmHeight / 2 } else { bm.bmHeight };
         (measured && bm.bmWidth > 0 && height > 0).then(|| bm.bmWidth.max(height))
     }
 }
 
-/// Resizes premultiplied BGRA pixels with a separable triangle filter. The
-/// filter widens when shrinking, so every source pixel contributes instead
-/// of the result sampling a few and turning jagged.
-fn resample(source: &IconPixels, size: u32) -> IconPixels {
-    let (sw, sh) = (source.width as usize, source.height as usize);
-    let side = size.max(1) as usize;
-    let mut wide = vec![0f32; side * sh * 4];
-    for y in 0..sh {
-        for x in 0..side {
-            let (start, weights) = taps(sw, side, x);
-            let out = &mut wide[(y * side + x) * 4..][..4];
-            for (at, weight) in start.zip(&weights) {
-                let pixel = &source.bgra[(y * sw + at) * 4..][..4];
-                for c in 0..4 {
-                    out[c] += pixel[c] as f32 * weight;
-                }
-            }
+struct MemoryDc(HDC);
+impl Drop for MemoryDc {
+    fn drop(&mut self) {
+        // SAFETY: the compatible DC is ours, after any selected bitmap is restored.
+        unsafe {
+            let _ = DeleteDC(self.0);
         }
-    }
-    let mut bgra = vec![0u8; side * side * 4];
-    let (out, _) = bgra.as_chunks_mut::<4>();
-    for y in 0..side {
-        for x in 0..side {
-            let (start, weights) = taps(sh, side, y);
-            let mut pixel = [0f32; 4];
-            for (at, weight) in start.zip(&weights) {
-                let row = &wide[(at * side + x) * 4..][..4];
-                for c in 0..4 {
-                    pixel[c] += row[c] * weight;
-                }
-            }
-            for (channel, value) in out[y * side + x].iter_mut().zip(pixel) {
-                *channel = value.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    IconPixels {
-        width: side as u32,
-        height: side as u32,
-        bgra,
     }
 }
 
-/// The source indices and normalized weights that produce destination
-/// pixel `at` in one dimension.
-fn taps(source: usize, destination: usize, at: usize) -> (std::ops::RangeInclusive<usize>, Vec<f32>) {
-    let scale = source as f32 / destination as f32;
-    let radius = scale.max(1.0);
-    let center = (at as f32 + 0.5) * scale - 0.5;
-    let first = (center - radius).ceil().max(0.0) as usize;
-    let last = ((center + radius).floor() as isize).clamp(0, source as isize - 1) as usize;
-    let mut weights: Vec<f32> = (first..=last)
-        .map(|index| (1.0 - (index as f32 - center).abs() / radius).max(0.0))
-        .collect();
-    let total: f32 = weights.iter().sum();
-    if total > 0.0 {
-        weights.iter_mut().for_each(|weight| *weight /= total);
-    } else {
-        weights.fill(1.0);
+struct Selection(HDC, HGDIOBJ);
+impl Drop for Selection {
+    fn drop(&mut self) {
+        // SAFETY: restore the original bitmap before either owner is dropped.
+        unsafe {
+            SelectObject(self.0, self.1);
+        }
     }
-    (first..=last, weights)
 }
 
 /// The icon drawn at `size` pixels over a gray `level` background, as BGRA rows.
 fn draw_on(icon: HICON, size: i32, level: u8) -> Option<Vec<u8>> {
+    let len = pixels::byte_len(size, size)?;
+    // SAFETY: the caller keeps the HICON alive. Our top-down DIB stores
+    // exactly len bytes. Rust borrows end before drawing and resume only
+    // after GDI flushes; selection drops before the bitmap and memory DC.
     unsafe {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -225,21 +166,23 @@ fn draw_on(icon: HICON, size: i32, level: u8) -> Option<Vec<u8>> {
         if dc.is_invalid() {
             return None;
         }
+        let dc = MemoryDc(dc);
         let mut bits = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
+        let bitmap = Owned::new(CreateDIBSection(Some(dc.0), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?);
+        if bits.is_null() {
             return None;
-        };
-        let previous = SelectObject(dc, bitmap.into());
-        let len = (size * size * 4) as usize;
-        std::slice::from_raw_parts_mut(bits as *mut u8, len).fill(level);
-        let drawn = DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).is_ok();
-        let _ = GdiFlush();
-        let pixels = drawn.then(|| std::slice::from_raw_parts(bits as *const u8, len).to_vec());
-        SelectObject(dc, previous);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
-        pixels
+        }
+        let previous = SelectObject(dc.0, (*bitmap).into());
+        if previous.is_invalid() {
+            return None;
+        }
+        let _selection = Selection(dc.0, previous);
+        std::slice::from_raw_parts_mut(bits.cast::<u8>(), len).fill(level);
+        let drawn = DrawIconEx(dc.0, 0, 0, icon, size, size, 0, None, DI_NORMAL).is_ok();
+        if !GdiFlush().as_bool() || !drawn {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec())
     }
 }
 
@@ -247,11 +190,17 @@ fn draw_on(icon: HICON, size: i32, level: u8) -> Option<Vec<u8>> {
 pub fn app_pixels(path: &str, size: i32) -> Option<IconPixels> {
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
     use windows::core::PCWSTR;
+    let length = pixels::byte_len(size, size)?;
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the worker owns the COM apartment and the null-terminated
+    // path lives through the call. load_icon checks dimensions and row count.
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let source = crate::indexer::load_icon(&item, size.max(64))?;
-        let mut bgra = vec![0; (size * size * 4) as usize];
+        if source.width == size as u32 && source.height == size as u32 {
+            return Some(source);
+        }
+        let mut bgra = vec![0; length];
         for y in 0..size as usize {
             for x in 0..size as usize {
                 let sx = ((x as f32 + 0.5) * source.width as f32 / size as f32 - 0.5).max(0.0);
@@ -282,48 +231,10 @@ pub fn app_pixels(path: &str, size: i32) -> Option<IconPixels> {
 mod tests {
     use super::*;
 
-    fn pixels(width: u32, height: u32, bgra: Vec<u8>) -> IconPixels {
-        IconPixels { width, height, bgra }
-    }
-
     #[test]
     fn hidden_indices_exclude_the_dock_row() {
         assert_eq!(hidden_indices(5, &[1, 3]), [0, 2, 4]);
         assert!(hidden_indices(3, &[0, 1, 2]).is_empty());
         assert_eq!(hidden_indices(2, &[]), [0, 1]);
-    }
-
-    #[test]
-    fn resampling_keeps_a_flat_color() {
-        let source = pixels(2, 2, [10u8, 20, 30, 40].repeat(4));
-        let resized = resample(&source, 5);
-        assert_eq!((resized.width, resized.height), (5, 5));
-        assert!(resized.bgra.chunks(4).all(|p| p == [10, 20, 30, 40]));
-    }
-
-    #[test]
-    fn shrinking_averages_neighbouring_pixels() {
-        // Two opaque columns, one black and one white, become one gray column.
-        let source = pixels(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]);
-        let resized = resample(&source, 1);
-        assert_eq!(resized.bgra, [128, 128, 128, 255]);
-    }
-
-    #[test]
-    fn upscaling_keeps_premultiplied_alpha_consistent() {
-        // A half-transparent white pixel stays premultiplied instead of
-        // brightening into a fringe.
-        let source = pixels(1, 1, vec![128, 128, 128, 128]);
-        let resized = resample(&source, 2);
-        assert!(resized.bgra.chunks(4).all(|p| p == [128, 128, 128, 128]));
-    }
-
-    #[test]
-    fn edges_blend_without_dark_fringes() {
-        // Opaque white beside fully transparent: the blend is half-covered
-        // white, so color and alpha stay equal in premultiplied form.
-        let source = pixels(2, 1, vec![255, 255, 255, 255, 0, 0, 0, 0]);
-        let resized = resample(&source, 1);
-        assert_eq!(resized.bgra, [128, 128, 128, 128]);
     }
 }

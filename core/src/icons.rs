@@ -1,6 +1,8 @@
 //! Executable icon keys shared by open windows and audio sessions.
 //! Pixel storage stays with the UI; the worker retains only live keys.
 
+pub mod pixels;
+
 use std::collections::{HashMap, HashSet};
 
 fn write_key(key: &mut String, exe: &str) {
