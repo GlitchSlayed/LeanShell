@@ -57,12 +57,20 @@ pub fn row_top(row: usize, window_h: f32, bottom: bool) -> f32 {
 
 /// The visible row at window DIP `y`, if any of `rows` rows is there.
 pub fn row_at(y: f32, rows: usize, window_h: f32, bottom: bool) -> Option<usize> {
-    let offset = if bottom { window_h - LIST_TOP - y } else { y - LIST_TOP };
-    if offset < 0.0 {
+    // Use the same top-inclusive, bottom-exclusive rectangles as drawing.
+    // Counting down from the query box assigns exact edges to the wrong row.
+    let last = rows.checked_sub(1)?;
+    let top = row_top(if bottom { last } else { 0 }, window_h, bottom);
+    let offset = y - top;
+    if !offset.is_finite() || offset < 0.0 {
         return None;
     }
     let row = (offset / ROW_H) as usize;
-    (row < rows).then_some(row)
+    if bottom {
+        last.checked_sub(row)
+    } else {
+        (row < rows).then_some(row)
+    }
 }
 
 /// Where a surface's widgets start. At the bottom of the screen the
@@ -90,6 +98,45 @@ mod tests {
         assert_eq!(row_top(0, h, true) + ROW_H, h - LIST_TOP);
         assert_eq!(row_top(2, h, true), LIST_PAD);
         assert_eq!(row_top(1, h, false), LIST_TOP + ROW_H);
+    }
+
+    #[test]
+    fn exact_bottom_row_edges_never_activate_the_previous_result_or_padding() {
+        let h = height(3);
+        assert_eq!(row_at(LIST_PAD, 3, h, true), Some(2));
+        assert_eq!(row_at(LIST_PAD + ROW_H, 3, h, true), Some(1));
+        assert_eq!(row_at(LIST_PAD + 2.0 * ROW_H, 3, h, true), Some(0));
+        assert_eq!(row_at(h - LIST_TOP, 3, h, true), None);
+        for y in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            for bottom in [false, true] {
+                assert_eq!(row_at(y, 3, h, bottom), None);
+            }
+        }
+    }
+
+    #[test]
+    fn each_physical_pixel_matches_the_visible_row_rectangles() {
+        for dpi in [96, 120, 144, 168, 192, 288] {
+            for total in 1..=10 {
+                let h = height(total);
+                for rows in 0..=total {
+                    for bottom in [false, true] {
+                        for px in -1..=(h * dpi as f32 / 96.0).ceil() as i32 {
+                            let y = px as f32 * 96.0 / dpi as f32;
+                            let expected = (0..rows).find(|row| {
+                                let top = row_top(*row, h, bottom);
+                                (top..top + ROW_H).contains(&y)
+                            });
+                            assert_eq!(
+                                row_at(y, rows, h, bottom),
+                                expected,
+                                "dpi={dpi} height={h} bottom={bottom} rows={rows} y={y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
