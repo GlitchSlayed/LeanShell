@@ -21,8 +21,9 @@ pub mod time;
 pub mod wifi;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -151,26 +152,46 @@ pub struct State {
     pub outputs: Vec<audio::Output>,
 }
 
+/// The launcher is the sole owner. Queued work and completed replies only
+/// borrow its identity, so A → B → A cannot revive the first A.
+pub struct ListTicket(Weak<Drill>);
+impl ListTicket {
+    pub fn current(&self) -> Option<Drill> {
+        // Return a copy: do not keep the list alive while a provider blocks.
+        self.0.upgrade().as_deref().copied()
+    }
+}
+
 pub enum Event {
     /// New state, loaded and retired icons, and how many commands the worker
     /// had run when it read the state.
     State(Box<State>, IconDelta<Arc<IconPixels>>, u64),
     /// The items of a list that Tab opened.
-    List(Drill, Vec<ResultItem>),
+    List(ListTicket, Vec<ResultItem>),
     Failed(String),
 }
 
 enum Request {
-    Refresh,
-    List(Drill),
+    Refresh(Arc<AtomicBool>),
+    List(ListTicket),
     Run(Command),
 }
 
 pub struct Commands {
     requests: Sender<Request>,
+    active_list: Option<Arc<Drill>>,
+    refresh_pending: Arc<AtomicBool>,
 }
 
 impl Commands {
+    fn new(requests: Sender<Request>) -> Self {
+        Self {
+            requests,
+            active_list: None,
+            refresh_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn spawn(hwnd: HWND, notify_msg: u32, icon_size: i32) -> (Commands, Receiver<Event>) {
         let (requests, rx) = channel();
         let (events, events_rx) = channel();
@@ -183,22 +204,44 @@ impl Commands {
         if let Err(e) = spawned {
             eprintln!("Warning: could not start commands thread: {e}");
         }
-        (Commands { requests }, events_rx)
+        (Commands::new(requests), events_rx)
     }
 
-    /// Reads the state again. The launcher calls this each time it opens.
+    /// Only one refresh may wait in the queue. Actions still enqueue in
+    /// order and force a fresh state after they run.
     pub fn refresh(&self) {
-        let _ = self.requests.send(Request::Refresh);
+        if !self.refresh_pending.swap(true, Ordering::AcqRel)
+            && self
+                .requests
+                .send(Request::Refresh(Arc::clone(&self.refresh_pending)))
+                .is_err()
+        {
+            self.refresh_pending.store(false, Ordering::Release);
+        }
     }
 
-    pub fn list(&self, drill: Drill) {
-        let _ = self.requests.send(Request::List(drill));
+    /// None means loading. A disconnected worker gets an immediate, useful
+    /// fallback instead of leaving the launcher on a permanent spinner.
+    pub fn start_list(&mut self, drill: Drill) -> Option<Vec<ResultItem>> {
+        let owner = Arc::new(drill);
+        let ticket = ListTicket(Arc::downgrade(&owner));
+        self.active_list = Some(owner);
+        if self.requests.send(Request::List(ticket)).is_err() {
+            self.cancel_list();
+            return Some(unavailable_list(drill));
+        }
+        None
+    }
+
+    pub fn cancel_list(&mut self) {
+        self.active_list = None;
     }
 
     /// Runs a command on the worker thread, then reads the state again. State
     /// events count the commands run so far, in the order of these calls.
-    pub fn run(&self, command: Command) {
-        let _ = self.requests.send(Request::Run(command));
+    #[must_use = "only show optimistic state for queued commands"]
+    pub fn run(&self, command: Command) -> bool {
+        self.requests.send(Request::Run(command)).is_ok()
     }
 }
 
@@ -250,8 +293,20 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
         while let Some(request) = next.take() {
             handled += 1;
             match request {
-                Request::Refresh => stale = true,
-                Request::List(drill) => send(Event::List(drill, list_items(drill, providers))),
+                Request::Refresh(pending) => {
+                    // Release before reading: changes while a provider is
+                    // running must be able to schedule one follow-up read.
+                    pending.store(false, Ordering::Release);
+                    stale = true;
+                }
+                Request::List(ticket) => {
+                    if let Some(drill) = ticket.current() {
+                        let items = list_items(drill, providers);
+                        if ticket.current().is_some() {
+                            send(Event::List(ticket, items));
+                        }
+                    }
+                }
                 Request::Run(command) => {
                     let skipped = superseded(&command, &requests, &mut queued);
                     let result = if skipped {
@@ -906,15 +961,19 @@ pub fn loading(drill: Drill) -> ResultItem {
     row(title, "", Action::None).glyph(drill.glyph()).verb("")
 }
 
+fn unavailable_list(drill: Drill) -> Vec<ResultItem> {
+    let page = match drill {
+        Drill::WifiNetworks => WIFI_SETTINGS,
+        Drill::BluetoothDevices => BLUETOOTH_SETTINGS,
+        Drill::AudioOutputs => SOUND_SETTINGS,
+    };
+    vec![open(&format!("{} unavailable · Open Settings", drill.title()), page).glyph(drill.glyph())]
+}
+
 /// Builds a list that Tab opened. Runs on the worker thread.
 fn list_items(drill: Drill, providers: Providers) -> Vec<ResultItem> {
     if !providers.supports(drill) {
-        let page = match drill {
-            Drill::WifiNetworks => WIFI_SETTINGS,
-            Drill::BluetoothDevices => BLUETOOTH_SETTINGS,
-            Drill::AudioOutputs => SOUND_SETTINGS,
-        };
-        return vec![open(&format!("{} unavailable · Open Settings", drill.title()), page).glyph(drill.glyph())];
+        return unavailable_list(drill);
     }
     match drill {
         Drill::WifiNetworks => network_items(Some(&wifi::state()), Some(&wifi::networks())),
@@ -1375,6 +1434,54 @@ mod system_action_tests {
                 .all(|i| !matches!(i.action, Action::Command(Command::NightLight(_))))
         );
     }
+    #[test]
+    fn reopened_or_reloaded_device_lists_never_accept_old_replies() {
+        let (tx, rx) = channel();
+        let mut commands = Commands::new(tx);
+        let mut start = |drill| {
+            assert!(commands.start_list(drill).is_none());
+            let Request::List(ticket) = rx.try_recv().unwrap() else {
+                panic!("not a list")
+            };
+            ticket
+        };
+        let first = start(Drill::AudioOutputs);
+        assert_eq!(first.current(), Some(Drill::AudioOutputs));
+        let other = start(Drill::BluetoothDevices);
+        let again = start(Drill::AudioOutputs);
+        let reload = start(Drill::AudioOutputs);
+        for ticket in [first, other, again] {
+            assert_eq!(ticket.current(), None);
+        }
+        assert_eq!(reload.current(), Some(Drill::AudioOutputs));
+        commands.cancel_list();
+        assert_eq!(reload.current(), None);
+        drop(rx);
+        assert!(!commands.run(Command::Mute(true)));
+        let fallback = commands.start_list(Drill::AudioOutputs).unwrap();
+        assert!(matches!(&fallback[0].action, Action::Open(page) if page==SOUND_SETTINGS));
+    }
+
+    #[test]
+    fn refresh_bursts_collapse_but_actions_and_later_refreshes_are_preserved() {
+        let (tx, rx) = channel();
+        let commands = Commands::new(tx);
+        for _ in 0..1024 {
+            commands.refresh();
+        }
+        assert!(commands.run(Command::Volume(10)));
+        assert!(commands.run(Command::Volume(20)));
+        let Request::Refresh(pending) = rx.try_recv().unwrap() else {
+            panic!("missing refresh")
+        };
+        assert!(matches!(rx.try_recv(), Ok(Request::Run(Command::Volume(10)))));
+        assert!(matches!(rx.try_recv(), Ok(Request::Run(Command::Volume(20)))));
+        assert!(rx.try_recv().is_err());
+        pending.store(false, Ordering::Release);
+        commands.refresh();
+        assert!(matches!(rx.try_recv(), Ok(Request::Refresh(_))));
+    }
+
     #[test]
     fn only_the_latest_toggle_of_a_kind_runs() {
         let (send, requests) = channel();

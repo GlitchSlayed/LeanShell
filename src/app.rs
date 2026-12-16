@@ -1221,6 +1221,7 @@ impl Launcher {
         }
         let opacity = self.morph_opacity();
         self.trim_file_icons();
+        self.commands.cancel_list();
         self.visible = false;
         self.radios.close();
         if self.morphed
@@ -1919,7 +1920,23 @@ impl Launcher {
             }
             _ => {}
         }
-        // Show the new state now; the worker confirms it.
+        // Never display a change or wait for an acknowledgement if the
+        // worker is gone. Slider/toggle commands copy without allocating.
+        let optimistic = command.stays_open().then(|| command.clone());
+        if !self.commands.run(command) {
+            tray::notify(
+                self.hwnd,
+                crate::channel::NAME,
+                "The command worker is unavailable.",
+                true,
+            );
+            return;
+        }
+        self.commands_sent += 1;
+        let Some(command) = optimistic else {
+            self.hide();
+            return;
+        };
         surface::apply(&command, &mut self.command_state);
         match &command {
             Command::WifiPower(on) => {
@@ -1948,17 +1965,9 @@ impl Launcher {
             Command::CloseWindow(hwnd) => self.command_state.windows.retain(|w| w.hwnd != *hwnd),
             _ => {}
         }
-        let stays_open = command.stays_open();
-        self.commands.run(command);
-        self.commands_sent += 1;
-        if !stays_open {
-            self.hide();
-            return;
-        }
         // Reload an open list, since the command may change it.
         if let Some(drill) = self.scope.as_ref().and_then(|s| s.drill) {
-            self.list = None;
-            self.commands.list(drill);
+            self.list = self.commands.start_list(drill);
         }
         let selected = self.selected;
         self.update_results();
@@ -1979,8 +1988,7 @@ impl Launcher {
         }
         let (title, drill, actions) = match item.drill {
             Some(drill) => {
-                self.list = None;
-                self.commands.list(drill);
+                self.list = self.commands.start_list(drill);
                 (drill.title().to_string(), Some(drill), Vec::new())
             }
             None => {
@@ -2006,6 +2014,7 @@ impl Launcher {
         let Some(scope) = self.scope.take() else {
             return false;
         };
+        self.commands.cancel_list();
         self.list = None;
         self.editor.set_text(&scope.query);
         self.update_results();
@@ -2044,8 +2053,10 @@ impl Launcher {
                     }
                     self.icons.extend(icons.loaded);
                 }
-                commands::Event::List(drill, items) => {
-                    if self.scope.as_ref().is_some_and(|s| s.drill == Some(drill)) {
+                commands::Event::List(ticket, items) => {
+                    if let Some(drill) = ticket.current()
+                        && self.scope.as_ref().is_some_and(|s| s.drill == Some(drill))
+                    {
                         self.list = Some(items);
                         changed = true;
                     }
