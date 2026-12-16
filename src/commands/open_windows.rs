@@ -72,16 +72,102 @@ impl Window {
 /// Windows that Alt+Tab would show, in z-order (most recently used first).
 /// Skips this process's windows.
 pub fn list() -> Vec<Window> {
-    let mut windows: Vec<Window> = Vec::new();
+    let mut scan = Scan::default();
+    // SAFETY: EnumWindows invokes collect synchronously. The local scan
+    // outlives every callback and its pointer is never retained.
     unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&raw mut windows as isize));
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut scan as isize));
     }
-    windows
+    scan.windows
+}
+
+/// Only successful image-path lookups are shared within a single list.
+/// Each window retains its own identity for control actions. Never keep
+/// this index across enumerations, as Windows can recycle a PID.
+#[derive(Default)]
+struct Scan {
+    windows: Vec<Window>,
+    paths: std::collections::HashMap<u32, usize>,
+    long_title: Vec<u16>,
+}
+
+impl Scan {
+    fn push(&mut self, id: WindowId, title: String, path: impl FnOnce(u32) -> String) {
+        // Small enumerations need no extra allocation. Promote to an index
+        // once instead of repeatedly scanning a long list of unique owners.
+        const SMALL: usize = 16;
+        let n = self.windows.len();
+        if n == SMALL {
+            self.paths.extend(
+                self.windows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, w)| (!w.exe.is_empty()).then_some((w.id.pid, i))),
+            );
+        }
+        let found = if n < SMALL {
+            self.windows
+                .iter()
+                .position(|w| w.id.pid == id.pid && !w.exe.is_empty())
+        } else {
+            self.paths.get(&id.pid).copied()
+        };
+        let exe = if let Some(i) = found {
+            self.windows[i].exe.clone()
+        } else {
+            let exe = path(id.pid);
+            // Failed lookups may be transient. Let the next row retry.
+            if n >= SMALL && !exe.is_empty() {
+                self.paths.insert(id.pid, n);
+            }
+            exe
+        };
+        self.windows.push(Window { id, title, exe });
+    }
+}
+
+/// Ordinary titles fit on the stack. A full buffer may be truncated, so
+/// allow one bounded retry and share its storage for this enumeration.
+fn window_title(hwnd: HWND, scratch: &mut Vec<u16>) -> Option<String> {
+    const MAX_UNITS: usize = 4096;
+    let mut local = [0u16; 512];
+    // SAFETY: These calls read a top-level caption only. The binding passes
+    // each buffer's actual length including room for the terminating NUL.
+    unsafe {
+        let len = GetWindowTextW(hwnd, &mut local);
+        if len == local.len() as i32 - 1 {
+            let needed = GetWindowTextLengthW(hwnd);
+            if needed > len {
+                let size = (needed as usize).min(MAX_UNITS) + 1;
+                if scratch.len() < size {
+                    scratch.resize(size, 0);
+                }
+                let len = GetWindowTextW(hwnd, &mut scratch[..size]);
+                return caption(&scratch[..size], len);
+            }
+        }
+        caption(&local, len)
+    }
+}
+
+fn caption(buffer: &[u16], len: i32) -> Option<String> {
+    if len <= 0 || len as usize >= buffer.len() {
+        return None;
+    }
+    let mut end = len as usize;
+    if end + 1 == buffer.len() && (0xd800..=0xdbff).contains(&buffer[end - 1]) {
+        // A clipped surrogate pair is not a replacement character.
+        end -= 1;
+    }
+    (end > 0).then(|| String::from_utf16_lossy(&buffer[..end]))
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: list supplied a live, exclusively borrowed Scan. Enumeration
+    // hands us top-level HWNDs; existing visibility and identity checks
+    // discard unsuitable windows before any title or display-path query.
     unsafe {
-        let windows = &mut *(lparam.0 as *mut Vec<Window>);
+        let scan = &mut *(lparam.0 as *mut Scan);
         if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
             return true.into();
         }
@@ -102,16 +188,9 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if id.pid == std::process::id() {
             return true.into();
         }
-        let mut title = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title);
-        if len <= 0 {
-            return true.into();
+        if let Some(title) = window_title(hwnd, &mut scan.long_title) {
+            scan.push(id, title, process_path);
         }
-        windows.push(Window {
-            id,
-            title: String::from_utf16_lossy(&title[..len as usize]),
-            exe: process_path(id.pid),
-        });
         true.into()
     }
 }
@@ -686,6 +765,54 @@ pub fn target_items(query: &str, target: Option<&Target>) -> Vec<crate::search::
             .glyph(glyph::WINDOW)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::{Scan, WindowId, caption};
+
+    #[test]
+    fn duplicate_paths_are_scoped_to_the_current_snapshot() {
+        for prefix in ["first", "second"] {
+            let mut scan = Scan::default();
+            let mut calls = 0;
+            for n in 0..128 {
+                let pid = 1 + (n % 31) as u32;
+                let id = WindowId {
+                    hwnd: n + 10,
+                    pid,
+                    tid: 7,
+                };
+                scan.push(id, n.to_string(), |pid| {
+                    calls += 1;
+                    format!("{prefix}/{pid}")
+                });
+                let row = scan.windows.last().expect("row");
+                assert_eq!(row.id, id);
+                assert_eq!(row.title, n.to_string());
+                assert_eq!(row.exe, format!("{prefix}/{pid}"));
+            }
+            assert_eq!(calls, 31);
+        }
+    }
+
+    #[test]
+    fn retry_failed_paths_and_drop_partial_surrogates() {
+        let mut scan = Scan::default();
+        let id = WindowId {
+            hwnd: 1,
+            pid: 23,
+            tid: 9,
+        };
+        scan.push(id, "first".into(), |_| String::new());
+        scan.push(WindowId { hwnd: 2, ..id }, "second".into(), |_| "ok".into());
+        assert_eq!(scan.windows[1].exe, "ok");
+        assert_eq!(caption(&[65, 0xd83d, 0], 2).as_deref(), Some("A"));
+        assert_eq!(caption(&[65, 0xd83d, 0xde80, 0], 3).as_deref(), Some("A🚀"));
+        for n in [-1, 0, 3, i32::MAX] {
+            assert!(caption(&[65, 0, 0], n).is_none());
+        }
+    }
 }
 
 #[cfg(test)]
