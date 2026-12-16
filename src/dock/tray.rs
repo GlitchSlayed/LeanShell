@@ -36,7 +36,7 @@ fn wanted(icon: &Icon) -> bool {
 
 /// Picks the shown icons, the promoted ones for the dock, and the rest for
 /// the flyout, reusing pixels for icons that didn't change.
-pub fn update(old: Vec<Shown>, icons: Vec<Icon>, size: i32) -> (Vec<Shown>, Vec<usize>, Vec<usize>) {
+pub fn update(old: Vec<Shown>, icons: Vec<Icon>, size: i32, limit: usize) -> (Vec<Shown>, Vec<usize>, Vec<usize>) {
     let mut cache: HashMap<Key, (u64, Arc<IconPixels>)> = old
         .into_iter()
         .filter_map(|shown| Some((shown.icon.key(), (shown.icon.revision, shown.pixels?))))
@@ -55,20 +55,40 @@ pub fn update(old: Vec<Shown>, icons: Vec<Icon>, size: i32) -> (Vec<Shown>, Vec<
             Shown { icon, pixels }
         })
         .collect();
-    let inline: Vec<usize> = shown
-        .iter()
-        .enumerate()
-        .filter(|(_, shown)| shown.icon.promoted == Some(true) && shown.pixels.is_some())
-        .map(|(index, _)| index)
-        .take(logic::MAX_INLINE)
-        .collect();
-    let hidden = hidden_indices(shown.len(), &inline);
+    let (mut inline, mut hidden) = (Vec::new(), Vec::new());
+    arrange(&shown, limit, &mut inline, &mut hidden);
     (shown, inline, hidden)
 }
 
-/// Indices into `shown` that stay in the flyout instead of the dock row.
-fn hidden_indices(count: usize, inline: &[usize]) -> Vec<usize> {
-    (0..count).filter(|index| !inline.contains(index)).collect()
+fn promoted(shown: &Shown) -> bool {
+    shown.icon.promoted == Some(true) && shown.pixels.is_some()
+}
+
+pub fn inline_count(shown: &[Shown], limit: usize) -> usize {
+    shown.iter().filter(|item| promoted(item)).take(limit).count()
+}
+
+/// Reflow existing pixels when the available span changes. Neither the
+/// notification host nor the user's promotion choices need to change.
+pub fn arrange(shown: &[Shown], limit: usize, inline: &mut Vec<usize>, hidden: &mut Vec<usize>) {
+    split_indices(shown.iter().map(promoted), limit, inline, hidden);
+}
+
+fn split_indices(
+    eligible: impl IntoIterator<Item = bool>,
+    limit: usize,
+    inline: &mut Vec<usize>,
+    hidden: &mut Vec<usize>,
+) {
+    inline.clear();
+    hidden.clear();
+    for (i, promoted) in eligible.into_iter().enumerate() {
+        if promoted && inline.len() < limit {
+            inline.push(i);
+        } else {
+            hidden.push(i);
+        }
+    }
 }
 
 /// The largest size an icon is drawn at before resampling. Tray icons are
@@ -232,9 +252,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_indices_exclude_the_dock_row() {
-        assert_eq!(hidden_indices(5, &[1, 3]), [0, 2, 4]);
-        assert!(hidden_indices(3, &[0, 1, 2]).is_empty());
-        assert_eq!(hidden_indices(2, &[]), [0, 1]);
+    fn compact_tray_preserves_flyout_order_and_recovers_promoted_icons() {
+        let (mut inline, mut hidden) = (vec![], vec![]);
+        let eligible = [false, true, false, true, false];
+        for (limit, row, flyout) in [
+            (5, vec![1, 3], vec![0, 2, 4]),
+            (1, vec![1], vec![0, 2, 3, 4]),
+            (0, vec![], vec![0, 1, 2, 3, 4]),
+            (5, vec![1, 3], vec![0, 2, 4]),
+        ] {
+            split_indices(eligible, limit, &mut inline, &mut hidden);
+            assert_eq!(inline, row);
+            assert_eq!(hidden, flyout);
+        }
+        split_indices([], 5, &mut inline, &mut hidden);
+        assert!(inline.is_empty() && hidden.is_empty());
     }
 }

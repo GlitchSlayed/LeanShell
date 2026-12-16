@@ -214,6 +214,8 @@ struct State {
     /// false it stays on the primary screen.
     autohide: bool,
     show_search: bool,
+    /// Visibility for this placement; never changes the configured preference.
+    search_visible: bool,
     suspended: bool,
     frame_paced: bool,
     held_dpi: Option<u32>,
@@ -243,6 +245,7 @@ struct State {
     tray: Vec<tray::Shown>,
     /// Indices into `tray` of the icons shown in the dock itself.
     inline: Vec<usize>,
+    inline_limit: usize,
     /// Indices into `tray` of the icons left for the flyout, in cell order.
     hidden: Vec<usize>,
     /// Lists the notification icons missing from the dock above the chevron.
@@ -337,6 +340,7 @@ impl Dock {
             held: false,
             autohide: true,
             show_search: true,
+            search_visible: true,
             suspended: false,
             frame_paced: false,
             held_dpi: None,
@@ -358,6 +362,7 @@ impl Dock {
             tray_host: None,
             tray: Vec::new(),
             inline: Vec::new(),
+            inline_limit: logic::MAX_INLINE,
             hidden: Vec::new(),
             flyout: HWND::default(),
             flyout_open: false,
@@ -1160,12 +1165,14 @@ impl State {
         }
     }
 
-    fn slot_budget(&self) -> logic::SlotBudget {
+    fn slot_budget(&self, span: i32, dpi: f32, scale: f32) -> (logic::SlotBudget, usize) {
+        let fixed = self.status.parts(self.tray_host.as_ref().map(|_| 0));
         logic::SlotBudget {
             panel: self.display_mode == DisplayMode::Panel,
             show_search: self.show_search,
             has_divider: !self.pinned.is_empty() && self.items.len() > self.pinned.len(),
         }
+        .fit(span, dpi, scale, &fixed)
     }
 
     fn app_layout(&self) -> logic::AppLayout {
@@ -1184,7 +1191,7 @@ impl State {
         logic::AppLayout {
             count: self.count(),
             pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
-            show_search: self.show_search,
+            show_search: self.search_visible,
             panel,
             center_apps: self.display_mode == DisplayMode::Panel && self.panel_align == PanelAlign::Center,
             vertical: is_vert,
@@ -1393,15 +1400,18 @@ impl State {
                     let margin = (logic::margin(layout_scale) * scale).round() as i32;
                     (upper.left + margin)..(upper.right - margin)
                 } else {
-                    let parts = self.parts();
-                    let capacity = self.slot_budget().capacity(mon_w, scale, layout_scale, &parts);
+                    let (budget, limit) = self.slot_budget(mon_w, scale, layout_scale);
+                    let parts = self
+                        .status
+                        .parts(self.tray_host.as_ref().map(|_| tray::inline_count(&self.tray, limit)));
+                    let capacity = budget.capacity(mon_w, scale, layout_scale, &parts);
                     let scroll = self.scroll.min(self.items.len().saturating_sub(capacity));
                     let count = self.items.len().saturating_sub(scroll).min(capacity);
                     let pinned = self.pinned.len().saturating_sub(scroll).min(count);
                     let layout = logic::AppLayout {
                         count,
                         pinned,
-                        show_search: self.show_search,
+                        show_search: budget.show_search,
                         panel: None,
                         center_apps: false,
                         vertical: false,
@@ -1681,9 +1691,8 @@ impl State {
                     .into_iter()
                     .map(|shown| shown.icon)
                     .collect();
-                (self.tray, self.inline, self.hidden) = tray::update(Vec::new(), icons, size);
+                (self.tray, self.inline, self.hidden) = tray::update(Vec::new(), icons, size, self.inline_limit);
             }
-            let parts = self.parts();
             let layout_scale = logic::layout_scale(self.app_icon_size);
             // For vertical panels (Left/Right) the main axis is height; for horizontal
             // (Top/Bottom and all Dock modes) the main axis is width.
@@ -1694,7 +1703,21 @@ impl State {
             } else {
                 info.rcMonitor.right - info.rcMonitor.left
             };
-            self.capacity = self.slot_budget().capacity(mon_span, scale, layout_scale, &parts);
+            let (budget, limit) = self.slot_budget(mon_span, scale, layout_scale);
+            self.search_visible = budget.show_search;
+            if self.inline_limit != limit {
+                self.inline_limit = limit;
+                tray::arrange(&self.tray, limit, &mut self.inline, &mut self.hidden);
+                self.flyout_hover = None;
+                if matches!(self.hover_part, Some(logic::Part::Tray(_))) {
+                    self.hover_part = None;
+                }
+                if matches!(self.tip_target, Some(tray::Tip::Inline(_) | tray::Tip::Flyout(_))) {
+                    self.hide_tip();
+                }
+            }
+            let parts = self.parts();
+            self.capacity = budget.capacity(mon_span, scale, layout_scale, &parts);
             self.scroll = self.scroll.min(self.items.len().saturating_sub(self.capacity));
             self.prepare_visible_artwork();
             let height = (logic::height(layout_scale) * scale).round() as i32;
@@ -1905,7 +1928,8 @@ impl State {
     fn sync_tray(&mut self) {
         let icons = self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default();
         let size = tray::icon_size(self.dpi);
-        (self.tray, self.inline, self.hidden) = tray::update(std::mem::take(&mut self.tray), icons, size);
+        (self.tray, self.inline, self.hidden) =
+            tray::update(std::mem::take(&mut self.tray), icons, size, self.inline_limit);
         if self.flyout_hover.is_some_and(|i| i >= self.hidden.len()) {
             self.flyout_hover = None;
         }

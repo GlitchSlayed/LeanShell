@@ -150,15 +150,31 @@ pub struct SlotBudget {
 
 impl SlotBudget {
     /// Use the actual physical panel margins, then do all layout in DIPs.
-    /// The search tile takes a slot, but does not count toward app capacity.
-    pub fn capacity(self, mon_span: i32, dpi_scale: f32, scale: f32, parts: &[Part]) -> usize {
+    fn usable(self, mon_span: i32, dpi_scale: f32, scale: f32, parts: &[Part]) -> f32 {
         let span = if self.panel {
             let margins = 2.0 * (margin(scale) * dpi_scale).round();
             PanelSpan::new((mon_span as f32 - margins) / dpi_scale, parts, scale).apps_end(scale)
         } else {
             mon_span as f32 / dpi_scale - pad(scale) - status_width_scaled(parts, scale)
         };
-        let available = span - 2.0 * pad(scale) - if self.show_search { slot(scale) } else { 0.0 };
+        span - 2.0 * pad(scale)
+    }
+
+    /// Fit promoted icons only after reserving the search tile and at least
+    /// one app slot. On exceptionally short panels even the search tile can
+    /// collide with the fixed controls; leave it out until it fits again.
+    pub fn fit(self, mon_span: i32, dpi_scale: f32, scale: f32, fixed: &[Part]) -> (Self, usize) {
+        let free = self.usable(mon_span, dpi_scale, scale, fixed);
+        let show_search = self.show_search && free >= slot(scale);
+        let reserve = if show_search { 2.0 } else { 1.0 } * slot(scale);
+        let limit = ((free - reserve).max(0.0) / (TRAY_W * scale)) as usize;
+        (Self { show_search, ..self }, limit.min(MAX_INLINE))
+    }
+
+    /// The search tile takes a slot, but does not count toward app capacity.
+    pub fn capacity(self, mon_span: i32, dpi_scale: f32, scale: f32, parts: &[Part]) -> usize {
+        let available =
+            self.usable(mon_span, dpi_scale, scale, parts) - if self.show_search { slot(scale) } else { 0.0 };
         // A lone app never has a pin divider. Do not lose its only slot.
         let gap = if self.has_divider && available >= 2.0 * slot(scale) {
             separator_width(scale)
@@ -608,6 +624,37 @@ mod tests {
         };
         assert_eq!(no_search.capacity(one + SEPARATOR as i32, 1.0, 1.0, &parts), 2);
         assert_eq!(no_search.capacity(0, 1.0, 1.0, &parts), 0);
+    }
+
+    #[test]
+    fn compact_tray_frees_an_app_slot_and_restores_the_configured_search() {
+        let budget = SlotBudget {
+            panel: true,
+            show_search: true,
+            has_divider: true,
+        };
+        let fixed = parts(Some(0), true, true);
+        for span in [720, 768, 900, 1080, 1440, 1920] {
+            for dpi in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for scale in [0.75, 1.0, 1.25] {
+                    let (fit, limit) = budget.fit(span, dpi, scale, &fixed);
+                    let actual = parts(Some(limit), true, true);
+                    assert!(limit <= MAX_INLINE);
+                    if fit.show_search {
+                        assert!(fit.usable(span, dpi, scale, &actual) >= slot(scale));
+                    }
+                    if limit > 0 {
+                        assert!(fit.capacity(span, dpi, scale, &actual) >= 1);
+                    }
+                }
+            }
+        }
+        let (tiny, n) = budget.fit(720, 2.0, 1.25, &fixed);
+        assert!(!tiny.show_search);
+        assert_eq!(n, 0);
+        let (wide, n) = budget.fit(1920, 1.0, 1.0, &fixed);
+        assert!(wide.show_search);
+        assert_eq!(n, MAX_INLINE);
     }
 
     #[test]
