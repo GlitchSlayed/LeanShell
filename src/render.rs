@@ -18,11 +18,10 @@ use crate::search::{Kind, ResultItem};
 use crate::surface::nav::{self, Rect};
 use crate::surface::{Input, Widget};
 use crate::theme::Palette;
-use crate::util::wide;
 
 use layout::{HINT_W, ICON, ICON_X, INPUT_H, INPUT_TEXT_X, PAD, ROW_H, TEXT_X, WIDTH, input_top, row_top};
 pub use leanshell_render::layout::{self, surface_origin, surface_width};
-use leanshell_render::text::{compose, encode_label, initial, write_hint};
+use leanshell_render::text::{LayoutSlot, align_rows, compose, encode_label, initial, write_hint};
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
@@ -73,48 +72,16 @@ struct Formats {
     small: IDWriteTextFormat,
 }
 
-// Layouts survive animation geometry changes; keys include every shaping input.
-struct CachedLayout {
-    text: String,
-    width: f32,
-    layout: IDWriteTextLayout,
-}
-
-struct CachedTitle {
-    text: String,
-    width: f32,
-    highlights: Vec<(u32, u32)>,
-    layout: IDWriteTextLayout,
-}
-
-fn cached_layout(
-    cached: &mut Option<CachedLayout>,
-    dw: &IDWriteFactory,
-    format: &IDWriteTextFormat,
-    text: &str,
-    width: f32,
-    height: f32,
-) -> Result<IDWriteTextLayout> {
-    if cached.as_ref().is_none_or(|c| c.text != text || c.width != width) {
-        let layout = unsafe { dw.CreateTextLayout(&wide(text), format, width, height)? };
-        *cached = Some(CachedLayout {
-            text: text.into(),
-            width,
-            layout,
-        });
-    }
-    Ok(cached.as_ref().unwrap().layout.clone())
-}
-
 struct Target {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     matched: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
-    query_layout: Option<CachedLayout>,
-    chip_layout: Option<CachedLayout>,
-    titles: Vec<Option<CachedTitle>>,
+    query_layout: LayoutSlot<IDWriteTextLayout>,
+    chip_layout: LayoutSlot<IDWriteTextLayout>,
+    first_title: usize,
+    titles: Vec<LayoutSlot<IDWriteTextLayout>>,
     // Per-target scratch. Most frames fit without growing either buffer.
     wide: Vec<u16>,
     label: String,
@@ -301,8 +268,9 @@ impl Renderer {
                 accent: rt.CreateSolidColorBrush(&white, None)?,
                 matched: rt.CreateSolidColorBrush(&white, None)?,
                 bitmaps: HashMap::new(),
-                query_layout: None,
-                chip_layout: None,
+                query_layout: LayoutSlot::default(),
+                chip_layout: LayoutSlot::default(),
+                first_title: 0,
                 titles: Vec::new(),
                 wide: Vec::with_capacity(512),
                 label: String::with_capacity(128),
@@ -465,7 +433,11 @@ unsafe fn draw_frame(
         let mut text_x = INPUT_TEXT_X;
         if let Some(chip) = f.chip {
             let label = compose(&mut t.label, format_args!("{chip} \u{203A}"));
-            let layout = cached_layout(&mut t.chip_layout, dw, &fm.hint, label, 240.0, INPUT_H)?;
+            let layout = t
+                .chip_layout
+                .shape(label, (240.0, INPUT_H), &[], painter.wide, |units| {
+                    dw.CreateTextLayout(units, &fm.hint, 240.0, INPUT_H)
+                })?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let chip_w = metrics.width + 16.0;
@@ -490,8 +462,12 @@ unsafe fn draw_frame(
             *input_scroll = 0.0;
             painter.draw(f.placeholder, &fm.query, rect(text_x, 0.0, text_right, INPUT_H), brush);
         } else {
-            let layout = cached_layout(&mut t.query_layout, dw, &fm.query, f.text, 100_000.0, INPUT_H)?;
-            let caret = caret_x(&layout, f.caret);
+            let layout = t
+                .query_layout
+                .shape(f.text, (100_000.0, INPUT_H), &[], painter.wide, |units| {
+                    dw.CreateTextLayout(units, &fm.query, 100_000.0, INPUT_H)
+                })?;
+            let caret = caret_x(layout, f.caret);
             // Keep the caret in view when the text is wider than the box.
             if caret - *input_scroll > box_w - 2.0 {
                 *input_scroll = caret - box_w + 2.0;
@@ -504,7 +480,7 @@ unsafe fn draw_frame(
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
             if f.anchor != f.caret {
-                let anchor = caret_x(&layout, f.anchor);
+                let anchor = caret_x(layout, f.anchor);
                 brush.SetColor(&p.text_selection);
                 rt.FillRectangle(
                     &rect(
@@ -519,7 +495,7 @@ unsafe fn draw_frame(
             brush.SetColor(&p.text);
             rt.DrawTextLayout(
                 Vector2 { X: origin, Y: 0.0 },
-                &layout,
+                layout,
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
@@ -530,6 +506,14 @@ unsafe fn draw_frame(
             rt.FillRectangle(&rect(caret_at, mid - 12.0, caret_at + 1.5, mid + 12.0), accent);
         }
         rt.SetTransform(&Matrix3x2::translation(ox, oy));
+
+        let visible = if f.surface.is_some() {
+            0
+        } else {
+            f.rows.min(f.results.len().saturating_sub(f.scroll))
+        };
+        align_rows(&mut t.titles, t.first_title, f.scroll, visible);
+        t.first_title = f.scroll;
 
         let divider = if f.bottom { input_y - 1.0 } else { INPUT_H };
         if f.surface.is_some() {
@@ -594,31 +578,30 @@ unsafe fn draw_frame(
                 let more = f.chip.is_none() && item.has_more();
                 let hint_w = if more { HINT_W + 48.0 } else { HINT_W };
                 let text_right = width - PAD - hint_w;
-                if t.titles.len() < f.rows {
-                    t.titles.resize_with(f.rows, || None);
-                }
                 let title_width = text_right - TEXT_X;
-                if t.titles[row]
-                    .as_ref()
-                    .is_none_or(|c| c.text != item.title || c.width != title_width || c.highlights != item.highlights)
-                {
-                    let title = dw.CreateTextLayout(&wide(&item.title), &fm.title, title_width, 20.0)?;
-                    for &(start, length) in &item.highlights {
-                        let range = DWRITE_TEXT_RANGE {
-                            startPosition: start,
-                            length,
-                        };
-                        title.SetDrawingEffect(&t.matched.cast::<windows::core::IUnknown>()?, range)?;
-                        title.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
-                    }
-                    t.titles[row] = Some(CachedTitle {
-                        text: item.title.clone(),
-                        width: title_width,
-                        highlights: item.highlights.clone(),
-                        layout: title,
-                    });
-                }
-                let title = &t.titles[row].as_ref().unwrap().layout;
+                let title = t.titles[row].shape(
+                    &item.title,
+                    (title_width, 20.0),
+                    &item.highlights,
+                    painter.wide,
+                    |units| -> Result<_> {
+                        // SAFETY: DirectWrite consumes the units during layout creation;
+                        // the format and retained brush belong to this target.
+                        let title = dw.CreateTextLayout(units, &fm.title, title_width, 20.0)?;
+                        if !item.highlights.is_empty() {
+                            let effect = t.matched.cast::<windows::core::IUnknown>()?;
+                            for &(start, length) in &item.highlights {
+                                let range = DWRITE_TEXT_RANGE {
+                                    startPosition: start,
+                                    length,
+                                };
+                                title.SetDrawingEffect(&effect, range)?;
+                                title.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+                            }
+                        }
+                        Ok(title)
+                    },
+                )?;
                 let title_top = if item.subtitle.is_empty() {
                     mid - 10.0
                 } else {

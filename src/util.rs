@@ -24,10 +24,6 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
-
 /// DirectWrite needs UTF-16 offsets; the text editor uses byte offsets.
 pub fn utf16_offset(s: &str, byte: usize) -> u32 {
     s[..byte].encode_utf16().count() as u32

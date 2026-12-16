@@ -40,9 +40,139 @@ pub fn write_hint(buffer: &mut Vec<u16>, verb: &str, more: bool) {
     }
 }
 
+/// One layout per visible row, query or scope chip. The owning render
+/// target supplies one stable text format and releases the slot with it.
+pub struct LayoutSlot<T> {
+    text: String,
+    size: (f32, f32),
+    highlights: Vec<(u32, u32)>,
+    layout: Option<T>,
+}
+
+impl<T> Default for LayoutSlot<T> {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            size: (0.0, 0.0),
+            highlights: Vec::new(),
+            layout: None,
+        }
+    }
+}
+
+impl<T> LayoutSlot<T> {
+    /// Publish the new key only after shaping and applying every effect.
+    /// A hit borrows the existing layout and never touches the UTF-16 scratch.
+    pub fn shape<E>(
+        &mut self,
+        text: &str,
+        size: (f32, f32),
+        highlights: &[(u32, u32)],
+        scratch: &mut Vec<u16>,
+        build: impl FnOnce(&[u16]) -> Result<T, E>,
+    ) -> Result<&T, E> {
+        if self.layout.is_none() || self.size != size || self.text != text || self.highlights != highlights {
+            encode_label(scratch, text);
+            let layout = build(scratch)?;
+            text.clone_into(&mut self.text);
+            highlights.clone_into(&mut self.highlights);
+            self.size = size;
+            self.layout = Some(layout);
+        }
+        Ok(self
+            .layout
+            .as_ref()
+            .expect("a cache miss installs a layout or returns an error"))
+    }
+}
+
+/// Follow the *item index* as visible rows scroll, rather than re-shaping
+/// every title at its new screen position. Cache hits still require equal
+/// text, dimensions and highlights. No offscreen list entries are retained.
+pub fn align_rows<T: Default>(rows: &mut Vec<T>, previous: usize, first: usize, count: usize) {
+    let old = rows.len();
+    if old < count {
+        rows.resize_with(count, T::default);
+    }
+    if first > previous && first - previous < old {
+        rows.rotate_left(first - previous);
+    } else if previous > first && previous - first < count {
+        rows.rotate_right(previous - first);
+    }
+    rows.truncate(count);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compose, encode_label, initial, write_hint};
+    use super::{LayoutSlot, align_rows, compose, encode_label, initial, write_hint};
+    #[test]
+    fn layout_keys_track_unicode_highlights_size_and_failed_builds() {
+        let mut slot = LayoutSlot::default();
+        let mut scratch = Vec::new();
+        let mut builds = 0;
+        let mut get = |text: &str, width, height, ranges: &[(u32, u32)], fail| {
+            slot.shape(text, (width, height), ranges, &mut scratch, |wide| {
+                assert_eq!(String::from_utf16(wide).unwrap(), text);
+                builds += 1;
+                if fail { Err("failed layout") } else { Ok(builds) }
+            })
+            .copied()
+        };
+        let text = "💡 café";
+        assert_eq!(get(text, 96., 20., &[], false), Ok(1));
+        assert_eq!(get(text, 96., 20., &[], true), Ok(1));
+        assert_eq!(get(text, 96., 20., &[(0, 2)], false), Ok(2));
+        assert_eq!(get(text, 96., 20., &[(3, 4)], false), Ok(3));
+        assert_eq!(get(text, 100., 20., &[(3, 4)], false), Ok(4));
+        assert_eq!(get(text, 100., 22., &[(3, 4)], false), Ok(5));
+        assert_eq!(get("other", 100., 22., &[], true), Err("failed layout"));
+        assert_eq!(get(text, 100., 22., &[(3, 4)], true), Ok(5));
+        assert_eq!(get("other", 100., 22., &[], false), Ok(7));
+        assert_eq!(get("", 100., 22., &[], false), Ok(8));
+    }
+
+    #[test]
+    fn scrolling_and_resizing_keep_every_overlapping_index() {
+        for old in 0..=20 {
+            for len in 0..=20 {
+                for first in 0..=48 {
+                    let previous = 24;
+                    let mut rows: Vec<_> = (previous..previous + old).map(Some).collect();
+                    align_rows(&mut rows, previous, first, len);
+                    assert_eq!(rows.len(), len);
+                    for (i, row) in rows.into_iter().enumerate() {
+                        if (previous..previous + old).contains(&(i + first)) {
+                            assert_eq!(row, Some(i + first));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_step_scroll_shapes_only_the_new_title() {
+        let mut slots: Vec<LayoutSlot<usize>> = Vec::new();
+        let mut scratch = Vec::with_capacity(96);
+        let mut start = 0;
+        let mut builds = 0;
+        for first in (0..=20).chain((0..20).rev()) {
+            align_rows(&mut slots, start, first, 8);
+            for (row, slot) in slots.iter_mut().enumerate() {
+                let index = first + row;
+                let text = format!("App {index:02}");
+                let layout = slot
+                    .shape(&text, (100., 20.), &[(0, 3)], &mut scratch, |_| {
+                        builds += 1;
+                        Ok::<_, ()>(index)
+                    })
+                    .unwrap();
+                assert_eq!(*layout, index);
+            }
+            start = first;
+        }
+        assert_eq!(builds, 8 + 40);
+    }
 
     #[test]
     fn label_scratch_preserves_unicode_and_never_reuses_stale_text() {
