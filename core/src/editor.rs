@@ -74,34 +74,41 @@ impl Editor {
     /// Buffers UTF-16 surrogate pairs from separate `WM_CHAR` messages.
     /// Returns true when a complete character changes the text.
     pub fn push_utf16(&mut self, unit: u16) -> bool {
-        match unit {
+        self.push_utf16_bounded(unit, usize::MAX)
+    }
+
+    /// Limit the resulting UTF-8 text, not incoming UTF-16 units. A full
+    /// draft can still replace selected text. Reject a complete scalar as a
+    /// unit when it would overflow, preserving the selection and caret.
+    pub fn push_utf16_bounded(&mut self, unit: u16, max_bytes: usize) -> bool {
+        let ch = match unit {
             0xD800..=0xDBFF => {
                 self.high_surrogate = Some(unit);
-                false
+                return false;
             }
             0xDC00..=0xDFFF => {
                 let Some(high) = self.high_surrogate.take() else {
                     return false;
                 };
-                // Both ranges were checked above. Encode on the stack instead
-                // of allocating a second String for each supplementary scalar.
                 let Some(Ok(ch)) = char::decode_utf16([high, unit]).next() else {
                     return false;
                 };
-                self.insert(ch.encode_utf8(&mut [0; 4]));
-                true
+                ch
             }
             _ => {
                 self.high_surrogate = None;
-                match char::from_u32(unit as u32) {
-                    Some(c) if !c.is_control() => {
-                        self.insert(c.encode_utf8(&mut [0; 4]));
-                        true
-                    }
-                    _ => false,
-                }
+                let Some(ch) = char::from_u32(u32::from(unit)).filter(|ch| !ch.is_control()) else {
+                    return false;
+                };
+                ch
             }
+        };
+        let retained = self.text.len() - self.selection().len();
+        if ch.len_utf8() > max_bytes.saturating_sub(retained) {
+            return false;
         }
+        self.insert(ch.encode_utf8(&mut [0; 4]));
+        true
     }
 
     pub fn backspace(&mut self, word: bool) -> bool {
@@ -249,6 +256,53 @@ mod tests {
         e.clear();
         assert!(!e.push_utf16(0xDE00));
         assert_eq!((e.text(), e.selection()), ("", 0..0));
+    }
+
+    #[test]
+    fn bounded_input_replaces_selections_atomically_by_completed_character() {
+        let mut e = typed("abc");
+        e.left(false, true);
+        for unit in "💡".encode_utf16() {
+            assert!(!e.push_utf16_bounded(unit, 5));
+        }
+        assert_eq!((e.text(), e.selected_text()), ("abc", "c"));
+        assert!(!e.push_utf16_bounded(0xDCA1, 6));
+        assert!(!e.push_utf16_bounded(0xD83D, 6));
+        assert!(e.push_utf16_bounded(0xDCA1, 6));
+        assert_eq!(e.text(), "ab💡");
+        assert!(!e.push_utf16_bounded(65, 6));
+        e.select_all();
+        assert!(!e.push_utf16_bounded(65, 0));
+        assert!(e.push_utf16_bounded(65, 1));
+        assert_eq!(e.text(), "A");
+    }
+
+    #[test]
+    fn bounded_input_never_splits_or_drops_a_selection_at_the_limit() {
+        let mut editor = Editor::default();
+        for ch in ['a', 'é', '中', '💡'] {
+            for len in 250..=256 {
+                let start = "x".repeat(len);
+                for selected in 0..=4 {
+                    editor.set_text(&start);
+                    for _ in 0..selected {
+                        editor.left(false, true);
+                    }
+                    let mut accepted = false;
+                    for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                        accepted |= editor.push_utf16_bounded(unit, 256);
+                    }
+                    assert_eq!(accepted, len - selected + ch.len_utf8() <= 256);
+                    if accepted {
+                        assert_eq!(editor.text(), format!("{}{ch}", &start[..len - selected]));
+                        assert!(!editor.has_selection());
+                    } else {
+                        assert_eq!(editor.text(), start);
+                        assert_eq!(editor.selection(), len - selected..len);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

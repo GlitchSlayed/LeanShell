@@ -83,24 +83,34 @@ impl Preview {
     fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, dpi: u32) -> bool {
         match msg {
             WM_CHAR => {
-                // Bound pasted/repeated input. The editor accepts only printable scalars.
-                if self.editor.text().len() >= 256 || !self.editor.push_utf16(wp.0 as u16) {
+                if !self.editor.push_utf16_bounded(wp.0 as u16, 256) {
                     return false;
                 }
                 self.refresh();
             }
-            WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
-                VK_UP => self.selected = self.selected.saturating_sub(1),
-                VK_DOWN => self.selected = (self.selected + 1).min(self.results.len().saturating_sub(1)),
-                VK_LEFT => self.editor.left(false, false),
-                VK_RIGHT => self.editor.right(false, false),
-                VK_HOME => self.editor.home(false),
-                VK_END => self.editor.end(false),
-                VK_BACK if self.editor.backspace(false) => self.refresh(),
-                VK_DELETE if self.editor.delete(false) => self.refresh(),
-                VK_RETURN | VK_TAB if lp.0 & (1 << 30) == 0 => self.dark = !self.dark,
-                _ => return false,
-            },
+            WM_KEYDOWN => {
+                // SAFETY: Read modifier state for this window's current message,
+                // not global shortcuts or clipboard contents.
+                let (ctrl, shift) = unsafe {
+                    (
+                        GetKeyState(VK_CONTROL.0.into()) < 0 && GetKeyState(VK_MENU.0.into()) >= 0,
+                        GetKeyState(VK_SHIFT.0.into()) < 0,
+                    )
+                };
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_UP => self.selected = self.selected.saturating_sub(1),
+                    VK_DOWN => self.selected = (self.selected + 1).min(self.results.len().saturating_sub(1)),
+                    VK_A if ctrl => self.editor.select_all(),
+                    VK_LEFT => self.editor.left(ctrl, shift),
+                    VK_RIGHT => self.editor.right(ctrl, shift),
+                    VK_HOME => self.editor.home(shift),
+                    VK_END => self.editor.end(shift),
+                    VK_BACK if self.editor.backspace(ctrl) => self.refresh(),
+                    VK_DELETE if self.editor.delete(ctrl) => self.refresh(),
+                    VK_RETURN | VK_TAB if lp.0 & (1 << 30) == 0 => self.dark = !self.dark,
+                    _ => return false,
+                }
+            }
             WM_LBUTTONDOWN => {
                 let y = (lp.0 >> 16) as i16 as f32 * 96.0 / dpi as f32;
                 let Some(row) = layout::row_at(y, self.results.len(), layout::height(ROWS), false) else {
@@ -198,6 +208,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 });
             }
+            WM_KILLFOCUS => with_view(|view| view.editor.cancel_pending_utf16()),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }

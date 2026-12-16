@@ -18,7 +18,7 @@ if (-not (Test-Path .\src\preview.rs)) { throw "This checkout lacks the preview 
 cargo run --locked --release -p leanshell --bin leanshell -- --preview
 ```
 
-The **LeanShell Preview** window uses the launcher renderer with six sample apps. Try `vsc`, `wt`, `café` or `2+2`. Use the arrows or click a row, press **Enter** or **Tab** to change theme, and **Esc** to close.
+The **LeanShell Preview** window uses the launcher renderer with six sample apps. Try `vsc`, `wt`, `café` or `2+2`. Use **Ctrl+A** to replace a sample query and **Shift+arrow** to select text. Use Up/Down or click a row, press **Enter** or **Tab** to change theme, and **Esc** to close.
 
 Preview runs before normal startup. It doesn't register a shell, stop Explorer, change settings, install hooks or start a live index. Rows don't launch programs, execute commands or copy results. It tests the launcher, **not** the dock or shell takeover. See the [preview checklist](docs/vm-testing.md#non-installing-launcher-preview) for behavior to verify on Windows.
 
