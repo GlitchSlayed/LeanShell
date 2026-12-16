@@ -1773,7 +1773,7 @@ impl State {
     }
 
     /// The status parts, with the notification area while the dock hosts it.
-    fn parts(&self) -> Vec<logic::Part> {
+    fn parts(&self) -> logic::Parts {
         self.status.parts(self.tray_host.as_ref().map(|_| self.inline.len()))
     }
 

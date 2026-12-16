@@ -33,6 +33,7 @@ struct Target {
     brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, CachedIcon>,
     exe_key: String,
+    status_label: String,
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
     size: D2D_SIZE_U,
@@ -269,6 +270,7 @@ impl Renderer {
                     brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                     bitmaps: HashMap::new(),
                     exe_key: String::new(),
+                    status_label: String::new(),
                     tray: HashMap::new(),
                     size: D2D_SIZE_U::default(),
                 });
@@ -497,13 +499,17 @@ impl Renderer {
                 }
             }
 
-            let label = if muted { "Muted".to_string() } else { format!("{pct}%") };
+            let label = if muted {
+                "Muted"
+            } else {
+                leanshell_render::text::compose(&mut target.status_label, format_args!("{pct}%"))
+            };
             unsafe { target.brush.SetColor(&palette.text) };
             text(
                 &target.rt,
                 &target.brush,
                 &formats.small,
-                &label,
+                label,
                 rect(size.width - 48.0, 0.0, size.width - 8.0, size.height),
             );
             Ok(())
@@ -554,6 +560,7 @@ impl Renderer {
                         rt,
                         bitmaps: HashMap::new(),
                         exe_key: String::new(),
+                        status_label: String::new(),
                         tray: HashMap::new(),
                         size,
                     })
@@ -675,14 +682,14 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32) -> Re
 
 fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     background(target, frame.palette, 1.0);
-    let shown: Vec<_> = frame.hidden.iter().filter_map(|&index| frame.tray.get(index)).collect();
+    let shown = frame.hidden.iter().filter_map(|&index| frame.tray.get(index));
     target
         .tray
-        .retain(|key, _| shown.iter().any(|shown| shown.icon.key() == *key));
+        .retain(|key, _| shown.clone().any(|shown| shown.icon.key() == *key));
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
     let cell = logic::FLYOUT_CELL;
-    for (index, shown) in shown.iter().enumerate() {
+    for (index, shown) in shown.enumerate() {
         let (left, top) = logic::flyout_cell(index);
         if frame.hover == Some(index) {
             unsafe {
@@ -1084,7 +1091,13 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         upper,
                     );
                     brush.SetColor(&p.subtext);
-                    text(rt, brush, &formats.small, &format!("{}%", volume.percent), lower);
+                    text(
+                        rt,
+                        brush,
+                        &formats.small,
+                        leanshell_render::text::compose(&mut target.status_label, format_args!("{}%", volume.percent)),
+                        lower,
+                    );
                 }
                 Part::Battery => {
                     let Some(level) = status.battery else { continue };
@@ -1098,7 +1111,13 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         upper,
                     );
                     brush.SetColor(&p.subtext);
-                    text(rt, brush, &formats.small, &format!("{}%", level.percent), lower);
+                    text(
+                        rt,
+                        brush,
+                        &formats.small,
+                        leanshell_render::text::compose(&mut target.status_label, format_args!("{}%", level.percent)),
+                        lower,
+                    );
                 }
                 Part::Clock => {
                     brush.SetColor(&p.text);

@@ -341,19 +341,43 @@ impl Part {
     }
 }
 
-/// The parts this PC has: `tray` is the number of inline notification icons
-/// while the dock hosts the notification area, volume needs an output
-/// device, battery a battery.
-pub fn parts(tray: Option<usize>, volume: bool, battery: bool) -> Vec<Part> {
-    let tray = tray.map(|count| std::iter::once(Part::Chevron).chain((0..count.min(MAX_INLINE)).map(Part::Tray)));
-    tray.into_iter()
-        .flatten()
-        .chain(
-            [(Part::Volume, volume), (Part::Battery, battery), (Part::Clock, true)]
-                .into_iter()
-                .filter_map(|(part, shown)| shown.then_some(part)),
-        )
-        .collect()
+/// At most a chevron, MAX_INLINE icons, volume, battery and the clock.
+/// Hit testing and painting need the same order even while devices come and go.
+#[derive(Debug)]
+pub struct Parts {
+    entries: [Part; MAX_INLINE + 4],
+    len: usize,
+}
+
+impl std::ops::Deref for Parts {
+    type Target = [Part];
+
+    fn deref(&self) -> &[Part] {
+        &self.entries[..self.len]
+    }
+}
+
+/// A hosted but empty tray still gets a chevron; the clock is always last.
+pub fn parts(tray: Option<usize>, volume: bool, battery: bool) -> Parts {
+    let mut entries = [Part::Clock; MAX_INLINE + 4];
+    let mut len = 0;
+    if let Some(count) = tray {
+        entries[len] = Part::Chevron;
+        len += 1;
+        for index in 0..count.min(MAX_INLINE) {
+            entries[len] = Part::Tray(index);
+            len += 1;
+        }
+    }
+    if volume {
+        entries[len] = Part::Volume;
+        len += 1;
+    }
+    if battery {
+        entries[len] = Part::Battery;
+        len += 1;
+    }
+    Parts { entries, len: len + 1 }
 }
 
 /// The notification-area flyout: a grid of cells, as in Windows 11.
@@ -550,7 +574,7 @@ mod tests {
                     assert_eq!(layout.hit(gap, 10.0, scale), None);
                     assert_eq!(layout.hit(gap + extra - 0.1, 10.0, scale), None);
                 }
-                for part in &parts {
+                for part in parts.iter() {
                     let x = layout.part_left(*part, &parts, scale).unwrap();
                     assert_eq!(layout.part_hit(x + 1.0, 10.0, &parts, scale), Some(*part));
                 }
@@ -565,7 +589,7 @@ mod tests {
                     assert_eq!(hidden_search.left(1, scale), pad(scale));
                     assert_eq!(hidden_search.hit(pad(scale) + 1.0, 10.0, scale), Some(1));
                 }
-                for part in &parts {
+                for part in parts.iter() {
                     let px = hidden_search.part_left(*part, &parts, scale).unwrap();
                     assert_eq!(hidden_search.part_hit(px + 1.0, 10.0, &parts, scale), Some(*part));
                 }
@@ -578,7 +602,7 @@ mod tests {
                     center_apps: false,
                     vertical: false,
                 };
-                for part in &parts {
+                for part in parts.iter() {
                     let px = panel_layout.part_left(*part, &parts, scale).unwrap();
                     assert_eq!(panel_layout.part_hit(px + 1.0, 10.0, &parts, scale), Some(*part));
                 }
@@ -624,7 +648,7 @@ mod tests {
                 // Outside cross axis (X >= height): no hit
                 assert_eq!(v_layout.hit(height(scale) + 1.0, y + 5.0, scale), None);
             }
-            for part in &parts {
+            for part in parts.iter() {
                 let py = v_layout.part_left(*part, &parts, scale).unwrap();
                 assert_eq!(v_layout.part_hit(10.0 * scale, py + 1.0, &parts, scale), Some(*part));
                 assert_eq!(v_layout.part_hit(height(scale) + 1.0, py + 1.0, &parts, scale), None);
@@ -802,10 +826,29 @@ mod tests {
         assert_eq!(((HEIGHT + MARGIN) * 120.0 / 96.0).round() as i32, 81);
     }
     #[test]
+    fn status_order_matches_the_tray_and_available_devices() {
+        for tray in [None, Some(0), Some(1), Some(MAX_INLINE), Some(usize::MAX)] {
+            for volume in [false, true] {
+                for battery in [false, true] {
+                    let mut expected = Vec::new();
+                    if let Some(n) = tray {
+                        expected.push(Part::Chevron);
+                        expected.extend((0..n.min(MAX_INLINE)).map(Part::Tray));
+                    }
+                    expected.extend(volume.then_some(Part::Volume));
+                    expected.extend(battery.then_some(Part::Battery));
+                    expected.push(Part::Clock);
+                    assert_eq!(&parts(tray, volume, battery)[..], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tray_sits_between_apps_and_status() {
         let tray = parts(Some(2), true, true);
         assert_eq!(
-            tray,
+            &tray[..],
             [
                 Part::Chevron,
                 Part::Tray(0),
@@ -829,7 +872,7 @@ mod tests {
         );
         // Inline icons are capped; with none, only the chevron shows.
         assert_eq!(parts(Some(9), false, false).len(), 1 + MAX_INLINE + 1);
-        assert_eq!(parts(Some(0), false, false), [Part::Chevron, Part::Clock]);
+        assert_eq!(&parts(Some(0), false, false)[..], [Part::Chevron, Part::Clock]);
         // Tray icons fit the dock's height budget.
         const { assert!(TRAY_ICON < HEIGHT && TRAY_ICON < TRAY_W) };
     }
