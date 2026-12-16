@@ -412,14 +412,24 @@ const RUNNABLE: [&str; 12] = [
 
 const LINK_SCHEMES: [&str; 4] = ["http", "https", "ms-settings", "mailto"];
 
+/// Independent clocks and device state let a link-only page stay asleep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Updates {
+    pub clock: bool,
+    pub devices: bool,
+}
+
 impl Spec {
-    /// Clock-only panels need no periodic device queries.
-    pub fn clock_only(&self) -> bool {
-        !self.parts.is_empty()
-            && self
-                .parts
-                .iter()
-                .all(|p| matches!(p, Part::Clock { .. } | Part::Calendar { .. }))
+    pub(crate) fn updates(&self) -> Updates {
+        let mut updates = Updates::default();
+        for part in &self.parts {
+            match part {
+                Part::Clock { .. } | Part::Calendar { .. } => updates.clock = true,
+                Part::Link { .. } => {}
+                _ => updates.devices = true,
+            }
+        }
+        updates
     }
 
     /// Checks what a valid TOML spec could still get wrong.
@@ -712,10 +722,47 @@ mod tests {
     }
 
     #[test]
+    fn time_and_device_work_follow_the_visible_controls() {
+        let mut spec: Spec = toml::from_str(include_str!("calendar.toml")).unwrap();
+        spec.parts.clear();
+        spec.parts.push(Part::Link {
+            title: "Folder".into(),
+            target: "sample".into(),
+            detail: String::new(),
+        });
+        assert_eq!(spec.updates(), Updates::default());
+        spec.parts.push(Part::Clock { city: None });
+        assert_eq!(
+            spec.updates(),
+            Updates {
+                clock: true,
+                devices: false
+            }
+        );
+        spec.parts.push(Part::Battery);
+        assert_eq!(
+            spec.updates(),
+            Updates {
+                clock: true,
+                devices: true
+            }
+        );
+        let sound: Spec = toml::from_str(include_str!("sound.toml")).unwrap();
+        assert_eq!(
+            sound.updates(),
+            Updates {
+                clock: false,
+                devices: true
+            }
+        );
+    }
+
+    #[test]
     fn calendar_browsing_does_not_dispatch_commands() {
         for (text, expanded) in [(include_str!("calendar.toml"), true), (include_str!("now.toml"), false)] {
             let spec: Spec = toml::from_str(text).unwrap();
-            assert_eq!(spec.clock_only(), expanded);
+            assert!(spec.updates().clock);
+            assert_eq!(spec.updates().devices, !expanded);
             let widgets = resolve(&spec, &state(), "calendar", Cursor::default());
             assert_eq!(widgets.len(), 1);
             let widget = &widgets[0];

@@ -154,6 +154,13 @@ pub fn calendar_date(date: leanshell_core::calendar::Date) -> String {
     )
 }
 
+/// Cheap change key for a visible clock sharing a device refresh timer.
+pub(crate) fn minute_stamp() -> [u16; 5] {
+    // SAFETY: GetLocalTime returns a SYSTEMTIME value by copy.
+    let now = unsafe { GetLocalTime() };
+    [now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute]
+}
+
 /// Delay until just past the next minute boundary, recomputed after clock changes.
 pub fn until_next_minute() -> u32 {
     // SAFETY: this getter writes SYSTEMTIME into the binding's return value.

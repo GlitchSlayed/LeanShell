@@ -542,7 +542,8 @@ struct Morph {
 struct OpenSurface {
     /// Per-open navigation, never written to the user's preferences.
     calendar: CalendarCursor,
-    clock_only: bool,
+    updates: surface::Updates,
+    last_minute: Option<[u16; 5]>,
     /// Index into `Launcher::surfaces`.
     index: usize,
     widgets: Vec<Widget>,
@@ -2448,7 +2449,7 @@ impl Launcher {
         let Some(spec) = self.surfaces.specs.get(index) else {
             return;
         };
-        let clock_only = spec.clock_only();
+        let mut updates = spec.updates();
         let radio = match spec.title.as_str() {
             "Wi-Fi" => Some(true),
             "Bluetooth" => Some(false),
@@ -2457,12 +2458,17 @@ impl Launcher {
         self.leave_scope();
         self.radios.close();
         if let Some(wifi) = radio {
+            updates = surface::Updates {
+                clock: false,
+                devices: true,
+            };
             self.radios.open(wifi, self.hwnd, WM_APP_COMMANDS);
         }
         let rows_before = self.window_rows();
         self.surface = Some(OpenSurface {
             calendar: CalendarCursor::default(),
-            clock_only: clock_only && radio.is_none(),
+            updates,
+            last_minute: (updates.clock && updates.devices).then(commands::time::minute_stamp),
             index,
             widgets: Vec::new(),
             rects: Vec::new(),
@@ -2478,14 +2484,21 @@ impl Launcher {
         if self.window_rows() != rows_before {
             self.apply_size();
         }
-        if !clock_only || radio.is_some() {
-            self.commands.refresh();
+        if updates.devices {
+            if radio.is_none() {
+                self.commands.refresh();
+            }
             // SAFETY: the timer belongs to this live launcher window, with no callback.
             unsafe {
                 SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
             }
-        } else {
+        } else if updates.clock {
             self.schedule_clock_tick();
+        } else {
+            // SAFETY: An earlier surface may have owned this window's timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
+            }
         }
         self.invalidate();
     }
@@ -2910,19 +2923,30 @@ impl Launcher {
     }
 
     fn surface_tick(&mut self) {
-        if self.visible
-            && let Some(open) = &self.surface
-        {
-            if open.clock_only {
+        let Some(open) = self.surface.as_mut().filter(|_| self.visible) else {
+            return;
+        };
+        if !open.updates.devices {
+            if open.updates.clock {
                 self.schedule_clock_tick();
-            } else if self.radios.wifi.is_some() {
-                self.radios.take();
-                self.radios.refresh(self.hwnd, WM_APP_COMMANDS);
-            } else {
-                self.commands.refresh();
+                self.update_surface();
             }
-            // The clock changes without new state.
+            return;
+        }
+        if self.radios.wifi.is_some() {
+            self.radios.take();
+            self.radios.refresh(self.hwnd, WM_APP_COMMANDS);
             self.update_surface();
+            return;
+        }
+        self.commands.refresh();
+        // Device changes arrive through drain_command_events. Do not rebuild
+        // widgets from the same old state while the worker is still reading it.
+        if open.updates.clock {
+            let minute = commands::time::minute_stamp();
+            if open.last_minute.replace(minute) != Some(minute) {
+                self.update_surface();
+            }
         }
     }
 
@@ -3538,8 +3562,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMECHANGE => {
             with_launcher(|l| {
-                if l.visible && l.surface.as_ref().is_some_and(|open| open.clock_only) {
-                    l.surface_tick();
+                if l.visible
+                    && let Some(open) = l.surface.as_mut().filter(|open| open.updates.clock)
+                {
+                    if open.updates.devices {
+                        open.last_minute = Some(commands::time::minute_stamp());
+                    } else {
+                        l.schedule_clock_tick();
+                    }
+                    l.update_surface();
                 }
                 if let Some(dock) = &l.dock {
                     dock.dispatch(msg, wparam, lparam);
