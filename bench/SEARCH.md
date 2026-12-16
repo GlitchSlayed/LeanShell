@@ -63,3 +63,18 @@ The window fixture used `Project {i} - editor` and `Tool.exe`; results were empt
 A Rust 1.99.1 Linux fixture built 20 app actions and a trailing web action, inserted five file hits, then replaced them with twelve. Repeated 100 times, all 300 ordered row sets matched the [previous implementation](https://github.com/GlitchSlayed/LeanShell/commit/9af955bf8bda1f5b4567aeb630135909e292d442), including paths, actions, icon keys and highlights. Counting only calls to allocate or reallocate **during the merge**, the previous code made 45,700 calls. The new one made 100 when the original vector was shrunk to 21 slots, or zero when it already had room for 33. This excludes creating the inputs, provider calls and drawing.
 
 Run `cargo test --locked -p leanshell-core search::rows` for move-only rows, 4,096 mixed updates, display caps and selection visibility. In a headless launcher check with four visible slots, selecting the web row and then removing five intervening hits left the previous list scrolled to row two even though just two rows remained. The updated viewport shows both, with the web row still selected.
+
+## Launcher command suggestions
+
+On Rust 1.99.1 (Linux), a headless fixture compared the [previous command matcher](https://github.com/GlitchSlayed/LeanShell/commit/3821d40e7706f391dba29cd6fad10181a19441c1) with the borrowed-query and lazy-label path. It supplied synthetic audio, media, radio and theme states; time and hibernation providers were stand-ins. No device commands ran. Window-list routing was stubbed; see the separate window-filter check above.
+
+The fixture compared complete ordered command rows for 20,862 cases per channel, including title, action, glyph, drill-down and highlights. Both channels matched the prior cases. Separate checks covered the new `lean shell settings` spelling, `leanshell settings` on Nightly, the existing legacy alias and very large volume increments.
+
+| Query with a media session and audio device available | Prior allocator calls per 1,000 searches | New |
+| --- | ---: | ---: |
+| `nonesuch` | 29,000 | 0 |
+| `a bogus name` | 22,000 | 0 |
+| `media` | 35,000 | 8,000 |
+| `vol 43` | 28,000 | 5,000 |
+
+For `hi`, the previous path asked about hibernation every time even though power commands need three characters. The new path made no capability calls. These counts cover only command suggestions, not app ranking, file search, drawing, Windows API costs or user-visible latency. Run `cargo test --locked -p leanshell-core command::matching` for the portable routing and tokenization checks.

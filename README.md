@@ -32,6 +32,7 @@ These controls apply to a normal session, **not** the preview.
 | **Tab** or right-click a result | See more actions where available. For example, right-click a file to copy its path without opening it. **Esc** returns to the search. |
 | `?invoice` | Search files and folders without app results. |
 | `w code` | Find an open window by title without searching files. |
+| `lean shell settings` | Find the LeanShell Settings action. The unspaced `leanshell settings` works too. |
 | `sqrt(2) * 10` | Calculate locally. Press **Enter** to copy the answer. |
 | Click the panel clock or search `now` | See this week above quick controls. Choose **Month** for the full grid. |
 | Search `calendar` | Open directly in month view. The week starts on the day set in Windows. |

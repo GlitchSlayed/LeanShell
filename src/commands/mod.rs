@@ -31,7 +31,9 @@ use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
-use leanshell_core::command::matching::{WindowMatcher, window_filter};
+use leanshell_core::command::matching::{
+    WindowMatcher, command_query, command_words, local_settings_prefix, quit_prefix, window_filter,
+};
 use leanshell_core::icons::{ExecutableIcons, IconDelta};
 
 use crate::indexer::{self, IconPixels};
@@ -109,7 +111,7 @@ pub enum Command {
     /// Quits LeanShell. The launcher handles it, so the worker never sees it.
     Quit,
     /// Opens LeanShell's own Settings. The launcher handles it too.
-    WispSettings,
+    LeanShellSettings,
     /// Checks for and installs updates immediately. Handled by the launcher.
     UpdateNow,
 }
@@ -128,7 +130,7 @@ impl Command {
                 | Command::WmTaskView
                 | Command::WmSnap(_)
                 | Command::Quit
-                | Command::WispSettings
+                | Command::LeanShellSettings
                 | Command::UpdateNow
         )
     }
@@ -334,7 +336,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                             | Command::WmTaskView
                             | Command::WmSnap(_)
                             | Command::Quit
-                            | Command::WispSettings
+                            | Command::LeanShellSettings
                             | Command::UpdateNow
                             | Command::RadioView(_)
                             | Command::RadioSelect(_) => Ok(()),
@@ -448,11 +450,12 @@ pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     if let Some(filter) = window_filter(query) {
         return window_items(filter, &state.windows);
     }
-    let query = query.trim().to_lowercase();
+    let query = command_query(query);
     if query.is_empty() || query.starts_with(['>', '?']) {
         return Vec::new();
     }
-    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut slots = [""; 4];
+    let words = command_words(&query, &mut slots);
     let mut items = Vec::new();
     items.extend(setting_actions(&query, state));
     items.extend(wifi_items(&words, state.wifi.as_ref()));
@@ -461,7 +464,7 @@ pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     items.extend(media_items(&words, state.media.as_ref()));
     items.extend(power_items(&query));
     items.extend(wm_items(&query));
-    items.extend(wisp_settings_item(&query));
+    items.extend(local_settings_item(&query));
     items.extend(update_item(&query));
     items.extend(quit_item(&query));
     items.extend(time_items(&words));
@@ -611,16 +614,18 @@ fn volume_items(words: &[&str], state: Option<&Option<audio::State>>) -> Vec<Res
     let Some(Some(audio)) = state else {
         return Vec::new();
     };
-    let now = if audio.muted {
-        format!("Muted · {}", audio.device)
-    } else {
-        format!("Now {}% · {}", audio.volume, audio.device)
+    let now = || {
+        if audio.muted {
+            format!("Muted · {}", audio.device)
+        } else {
+            format!("Now {}% · {}", audio.volume, audio.device)
+        }
     };
     let set = |percent: u32| {
         let percent = percent.min(100);
         row(
             format!("Set volume to {percent}%"),
-            now.clone(),
+            now(),
             Action::Command(Command::Volume(percent)),
         )
         .glyph(glyph::VOLUME)
@@ -632,7 +637,7 @@ fn volume_items(words: &[&str], state: Option<&Option<audio::State>>) -> Vec<Res
         } else {
             ("Unmute", "Unmute", glyph::VOLUME)
         };
-        row(title, now.clone(), Action::Command(Command::Mute(muted)))
+        row(title, now(), Action::Command(Command::Mute(muted)))
             .glyph(glyph)
             .verb(verb)
     };
@@ -661,14 +666,14 @@ fn volume_items(words: &[&str], state: Option<&Option<audio::State>>) -> Vec<Res
             item.drill = Some(Drill::AudioOutputs);
             vec![item, open("Sound settings", SOUND_SETTINGS)]
         }
-        Some("up") => vec![set(audio.volume + 10)],
+        Some("up") => vec![set(audio.volume.saturating_add(10))],
         Some("down") => vec![set(audio.volume.saturating_sub(10))],
         Some("mute") => vec![mute(true)],
         Some("unmute") => vec![mute(false)],
         Some(value) => {
             let value = value.trim_end_matches('%');
             if let Some(step) = value.strip_prefix('+').and_then(|v| v.parse::<u32>().ok()) {
-                vec![set(audio.volume + step)]
+                vec![set(audio.volume.saturating_add(step))]
             } else if let Some(step) = value.strip_prefix('-').and_then(|v| v.parse::<u32>().ok()) {
                 vec![set(audio.volume.saturating_sub(step))]
             } else if let Ok(percent) = value.parse::<u32>() {
@@ -692,35 +697,39 @@ fn media_items(words: &[&str], state: Option<&Option<media::State>>) -> Vec<Resu
             Vec::new()
         };
     };
-    let track = [media.title.as_str(), media.artist.as_str(), media.app.as_str()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    // Do not format a track or build a play/pause row for unrelated app names.
+    let describe = |parts: [&str; 3]| {
+        let mut text = String::with_capacity(parts.iter().map(|s| s.len()).sum::<usize>() + 2 * " · ".len());
+        for part in parts.into_iter().filter(|s| !s.is_empty()) {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(part);
+        }
+        text
+    };
     let control = |title: &str, control: Control, glyph: &'static str, verb: &'static str| {
-        row(title, track.clone(), Action::Command(Command::Media(control)))
+        let track = describe([&media.title, &media.artist, &media.app]);
+        row(title, track, Action::Command(Command::Media(control)))
             .glyph(glyph)
             .verb(verb)
     };
-    // One play/pause toggle for whatever is playing, under every name.
-    let status = if media.playing { "Playing" } else { "Paused" };
-    let toggle = row(
-        if media.title.is_empty() {
-            status
-        } else {
-            media.title.as_str()
-        },
-        [media.artist.as_str(), media.app.as_str(), status]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · "),
-        Action::Command(Command::Media(Control::toggle(media.playing))),
-    )
-    .glyph(if media.playing { glyph::PAUSE } else { glyph::PLAY })
-    .verb(if media.playing { "Pause" } else { "Play" });
+    let toggle = || {
+        let status = if media.playing { "Playing" } else { "Paused" };
+        row(
+            if media.title.is_empty() {
+                status
+            } else {
+                media.title.as_str()
+            },
+            describe([&media.artist, &media.app, status]),
+            Action::Command(Command::Media(Control::toggle(media.playing))),
+        )
+        .glyph(if media.playing { glyph::PAUSE } else { glyph::PLAY })
+        .verb(if media.playing { "Pause" } else { "Play" })
+    };
     match *name {
-        "play" | "resume" | "pause" => vec![toggle],
+        "play" | "resume" | "pause" => vec![toggle()],
         "next" | "skip" => vec![control("Next track", Control::Next, glyph::NEXT, "Next")],
         "previous" | "prev" => vec![control(
             "Previous track",
@@ -729,7 +738,7 @@ fn media_items(words: &[&str], state: Option<&Option<media::State>>) -> Vec<Resu
             "Previous",
         )],
         "media" | "music" => vec![
-            toggle,
+            toggle(),
             control("Next track", Control::Next, glyph::NEXT, "Next"),
             control("Previous track", Control::Previous, glyph::PREVIOUS, "Previous"),
         ],
@@ -738,10 +747,11 @@ fn media_items(words: &[&str], state: Option<&Option<media::State>>) -> Vec<Resu
 }
 
 fn power_items(query: &str) -> Vec<ResultItem> {
-    let asks_hibernate = Power::Hibernate
-        .keywords()
-        .iter()
-        .any(|keyword| keyword.starts_with(query));
+    let asks_hibernate = query.chars().nth(2).is_some()
+        && Power::Hibernate
+            .keywords()
+            .iter()
+            .any(|keyword| keyword.starts_with(query));
     power_items_with_capability(query, asks_hibernate && power::can_hibernate())
 }
 
@@ -826,26 +836,14 @@ fn power_items_with_capability(query: &str, can_hibernate: bool) -> Vec<ResultIt
         .collect()
 }
 
-/// Wisp's own Settings, for `wisp`, `settings` or `wisp settings`, so they
-/// don't need the tray icon, which is hidden with the taskbar.
-fn wisp_settings_item(query: &str) -> Option<ResultItem> {
-    let name = crate::channel::NAME.to_lowercase();
-    let matches = query.chars().count() >= 3
-        && [
-            "wisp",
-            "wisp settings",
-            "settings",
-            "preferences",
-            &name,
-            &format!("{name} settings"),
-        ]
-        .iter()
-        .any(|keyword| keyword.starts_with(query));
+/// The legacy search term resolves to this channel's own Settings row.
+fn local_settings_item(query: &str) -> Option<ResultItem> {
+    let matches = local_settings_prefix(query, crate::channel::NIGHTLY);
     matches.then(|| {
         row(
             format!("{} Settings", crate::channel::NAME),
             "Theme, shortcut, dock and more",
-            Action::Command(Command::WispSettings),
+            Action::Command(Command::LeanShellSettings),
         )
         .glyph(glyph::SETTINGS)
         .verb("Open")
@@ -854,11 +852,7 @@ fn wisp_settings_item(query: &str) -> Option<ResultItem> {
 
 /// The tray icon is hidden with the taskbar, so the launcher offers Quit too.
 fn quit_item(query: &str) -> Option<ResultItem> {
-    let name = crate::channel::NAME.to_lowercase();
-    let matches = query.chars().count() >= 3
-        && ["quit", "exit"]
-            .iter()
-            .any(|verb| verb.starts_with(query) || format!("{verb} {name}").starts_with(query));
+    let matches = quit_prefix(query, crate::channel::NIGHTLY);
     matches.then(|| {
         let title = format!("Quit {}", crate::channel::NAME);
         row(
@@ -1130,9 +1124,9 @@ fn setting_actions(query: &str, state: &State) -> Vec<ResultItem> {
         for keyword in ["night light", "nightlight", "blue light"] {
             let target = if keyword.starts_with(query) {
                 state.night_light.map(|on| !on)
-            } else if query == format!("{keyword} on") {
+            } else if query.strip_prefix(keyword) == Some(" on") {
                 state.night_light.map(|_| true)
-            } else if query == format!("{keyword} off") {
+            } else if query.strip_prefix(keyword) == Some(" off") {
                 state.night_light.map(|_| false)
             } else {
                 None
@@ -1227,6 +1221,23 @@ mod tests {
 
     fn titles(query: &str, state: &State) -> Vec<String> {
         search(query, state).into_iter().map(|item| item.title).collect()
+    }
+
+    #[test]
+    fn large_volume_steps_are_bounded_and_settings_aliases_stay_local() {
+        let state = ready();
+        for (query, expected) in [("vol +4294967295", 100), ("vol -4294967295", 0), ("vol +3", 46)] {
+            assert_eq!(
+                search(query, &state)[0].action,
+                Action::Command(Command::Volume(expected))
+            );
+        }
+        for query in ["lean shell settings", "LeanShell Settings", "wisp settings"] {
+            assert_eq!(
+                search(query, &state)[0].action,
+                Action::Command(Command::LeanShellSettings)
+            );
+        }
     }
 
     #[test]

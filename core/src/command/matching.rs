@@ -2,6 +2,55 @@
 
 use std::borrow::Cow;
 
+/// App names and other lowercase ASCII input can pass through the command
+/// path without allocating a second query. Preserve full-string Unicode rules.
+pub fn command_query(query: &str) -> Cow<'_, str> {
+    let query = query.trim();
+    if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(query)
+    } else {
+        Cow::Owned(query.to_lowercase())
+    }
+}
+
+/// Common commands need one or two words. Keep room for "time in new york"
+/// without limiting longer place names or changing whitespace normalization.
+pub fn command_words<'a, 'q>(query: &'q str, slots: &'a mut [&'q str; 4]) -> Cow<'a, [&'q str]> {
+    let mut len = 0;
+    for word in query.split_whitespace() {
+        if len == slots.len() {
+            return Cow::Owned(query.split_whitespace().collect());
+        }
+        slots[len] = word;
+        len += 1;
+    }
+    Cow::Borrowed(&slots[..len])
+}
+
+/// The compatibility alias only finds LeanShell's own Settings action.
+pub fn local_settings_prefix(query: &str, nightly: bool) -> bool {
+    query.chars().nth(2).is_some()
+        && ([
+            "leanshell settings",
+            "lean shell settings",
+            "settings",
+            "preferences",
+            "wisp settings",
+        ]
+        .iter()
+        .any(|keyword| keyword.starts_with(query))
+            || nightly && "leanshell nightly settings".starts_with(query))
+}
+
+pub fn quit_prefix(query: &str, nightly: bool) -> bool {
+    let keywords = if nightly {
+        ["quit leanshell nightly", "exit leanshell nightly"]
+    } else {
+        ["quit leanshell", "exit leanshell"]
+    };
+    query.chars().nth(2).is_some() && keywords.iter().any(|keyword| keyword.starts_with(query))
+}
+
 /// Return the original filter. A lone "w" is still a normal app query.
 pub fn window_filter(query: &str) -> Option<&str> {
     let query = query.trim_start();
@@ -87,6 +136,53 @@ pub fn settings_pages<'a>(query: &str, pages: &[(&'a str, &str, &'a str)]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_parsing_borrows_short_queries_without_losing_long_names() {
+        for input in [
+            "",
+            "   code  ",
+            "Wi-Fi oFf",
+            "ΟΣ",
+            "İzmir",
+            "time in New York",
+            "  time\tin   san  luis\u{2003}obispo ",
+            "one two three four five six seven",
+        ] {
+            let query = command_query(input);
+            assert_eq!(query.as_ref(), input.trim().to_lowercase());
+            let mut slots = [""; 4];
+            let words = command_words(&query, &mut slots);
+            assert!(words.iter().copied().eq(query.split_whitespace()));
+            assert_eq!(matches!(words, Cow::Borrowed(_)), words.len() <= 4);
+        }
+        assert!(matches!(command_query("  code  "), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn settings_and_exit_prefixes_cover_both_channels() {
+        for nightly in [false, true] {
+            for q in [
+                "lea",
+                "lean shell",
+                "lean shell sett",
+                "leanshell settings",
+                "preferences",
+                "wisp settings",
+            ] {
+                assert!(local_settings_prefix(q, nightly));
+            }
+            for q in ["", "le", "wi", "wisp desk", "steam"] {
+                assert!(!local_settings_prefix(q, nightly));
+            }
+            assert!(quit_prefix("qui", nightly));
+            assert!(quit_prefix("exit lea", nightly));
+            assert!(!quit_prefix("ex", nightly));
+            assert!(!quit_prefix("quit wisp", nightly));
+            assert_eq!(local_settings_prefix("leanshell nightly se", nightly), nightly);
+            assert_eq!(quit_prefix("exit leanshell n", nightly), nightly);
+        }
+    }
 
     #[test]
     fn window_routing_borrows_the_filter_and_requires_a_space() {

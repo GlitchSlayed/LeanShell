@@ -1860,7 +1860,7 @@ impl Launcher {
                 }
                 return;
             }
-            Command::WispSettings => {
+            Command::LeanShellSettings => {
                 match launch::settings(false) {
                     Ok(()) => self.hide_after_launch(),
                     Err(error) => tray::notify(self.hwnd, "Could not open Settings", &error.message(), true),
