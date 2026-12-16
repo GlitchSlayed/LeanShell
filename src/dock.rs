@@ -23,6 +23,7 @@ mod tray;
 mod tray_page;
 #[path = "dock/window_page.rs"]
 mod window_page;
+use leanshell_core::dock::window_page::Button as PickerButton;
 
 /// Reserved height in DIPs at the default app icon size.
 pub const DEFAULT_RESERVED_HEIGHT: f32 = logic::HEIGHT + 2.0 * logic::MARGIN;
@@ -2095,6 +2096,7 @@ impl State {
 
     /// Keeps the list a moment while the pointer crosses to it, then hides it.
     fn leave_windows(&mut self) {
+        self.windows_page.pointer(None);
         if self.windows_slot.is_none() {
             return;
         }
@@ -3221,6 +3223,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     s.away = 0;
                     let _ = KillTimer(Some(s.hwnd), WINDOWS_HIDE_TIMER);
                     let hover = s.windows_hit(lp);
+                    s.windows_page.pointer(hover);
                     if s.windows_hover != hover {
                         s.windows_hover = hover;
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3240,11 +3243,27 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     s.leave_windows();
                     return LRESULT(0);
                 }
-                WM_LBUTTONUP | WM_MBUTTONUP => {
+                WM_CANCELMODE | WM_CAPTURECHANGED => {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        s.windows_page.pointer(None);
+                    }
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP => {
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
-                    if let Some(row) = s.windows_hit(lp) {
+                    let button = if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP) {
+                        PickerButton::Middle
+                    } else {
+                        PickerButton::Primary
+                    };
+                    let hit = s.windows_hit(lp);
+                    if matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONDOWN) {
+                        s.windows_page.press(hit, button);
+                        return LRESULT(0);
+                    }
+                    if let Some(row) = s.windows_page.release(hit, button) {
                         if let Some(target) = s.windows_page.target(row) {
                             s.hide_windows();
                             let result = if msg == WM_MBUTTONUP {

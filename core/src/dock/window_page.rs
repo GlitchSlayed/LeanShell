@@ -72,6 +72,12 @@ impl WindowBounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Primary,
+    Middle,
+}
+
 #[derive(Default)]
 pub struct WindowPage {
     targets: Vec<isize>,
@@ -79,6 +85,7 @@ pub struct WindowPage {
     first: usize,
     visible: usize,
     wheel: i32,
+    press: Option<(usize, Button)>,
 }
 
 impl WindowPage {
@@ -88,6 +95,7 @@ impl WindowPage {
     }
 
     pub fn clear(&mut self) {
+        self.press = None;
         self.targets.clear();
         self.rows.clear();
         self.first = 0;
@@ -98,6 +106,8 @@ impl WindowPage {
     /// Keep one real target even if there is only room for one row. In
     /// that case the wheel still reaches the rest without a footer.
     pub fn fit(&mut self, capacity: usize) {
+        // Relayout or refreshed titles can move a row under the pointer.
+        self.press = None;
         let total = self.targets.len();
         let footer = total > capacity && capacity > 1;
         self.visible = total.min(capacity - usize::from(footer));
@@ -144,6 +154,25 @@ impl WindowPage {
         (row >= 0.0 && row < self.rows.len() as f32).then_some(row as usize)
     }
 
+    /// A button-up event can arrive after a drag from another window.
+    /// Arm only a visible row, and never arm the footer for middle-click.
+    pub fn press(&mut self, row: Option<usize>, button: Button) {
+        self.press = row
+            .filter(|&i| i < self.rows.len() && (button == Button::Primary || i < self.visible))
+            .map(|i| (i, button));
+    }
+
+    pub fn pointer(&mut self, row: Option<usize>) {
+        if self.press.is_some_and(|(i, _)| row != Some(i)) {
+            self.press = None;
+        }
+    }
+
+    pub fn release(&mut self, row: Option<usize>, button: Button) -> Option<usize> {
+        let pressed = self.press.take()?;
+        row.filter(|&i| pressed == (i, button))
+    }
+
     pub fn target(&self, row: usize) -> Option<isize> {
         (row < self.visible).then(|| self.targets[self.first + row])
     }
@@ -154,6 +183,7 @@ impl WindowPage {
         if row != self.visible || row >= self.rows.len() {
             return false;
         }
+        self.press = None;
         let end = self.first + self.visible;
         self.first = if end == self.targets.len() {
             0
@@ -166,6 +196,7 @@ impl WindowPage {
 
     pub fn scroll(&mut self, delta: i16) -> bool {
         const NOTCH: i32 = 120;
+        self.press = None;
         self.wheel += i32::from(delta);
         let steps = self.wheel / NOTCH;
         self.wheel %= NOTCH;
@@ -205,6 +236,52 @@ mod tests {
                 }
                 assert!(seen.iter().all(|v| *v));
                 assert_eq!(page.first, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_requires_one_matching_press_and_release_inside_the_same_row() {
+        use Button::{Middle, Primary};
+        let mut page = WindowPage::default();
+        page.open([10, 20, 30, 40]);
+        page.fit(3);
+        for down in [Primary, Middle] {
+            for up in [Primary, Middle] {
+                for start in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    for end in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        page.press(start, down);
+                        let expected =
+                            start.filter(|&i| start == end && down == up && (i < 2 || (i == 2 && down == Primary)));
+                        assert_eq!(page.release(end, up), expected);
+                        assert_eq!(page.release(end, up), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_paging_relayout_and_reopening_cancel_armed_window_actions() {
+        for button in [Button::Primary, Button::Middle] {
+            for event in 0..8 {
+                let mut page = WindowPage::default();
+                page.open([10, 20, 30, 40]);
+                page.fit(3);
+                page.press(Some(0), button);
+                page.pointer(Some(0));
+                match event {
+                    0 => page.pointer(None),
+                    1 => page.pointer(Some(1)),
+                    2 => assert!(page.scroll(-120)),
+                    3 => assert!(!page.scroll(10)),
+                    4 => assert!(page.advance(2)),
+                    5 => page.fit(4),
+                    6 => page.clear(),
+                    _ => page.open([50, 60]),
+                }
+                page.pointer(Some(0));
+                assert_eq!(page.release(Some(0), button), None);
             }
         }
     }
