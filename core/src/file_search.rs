@@ -117,6 +117,28 @@ impl ActiveSearch {
 /// Drops noise, then orders by name match, user folders, path depth and recency.
 /// `passes` holds the rows of each query, each newest first.
 pub fn rank(passes: &[Vec<Row>], request: &FileRequest, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
+    rank_rows(passes, request, profile, matcher, Order::NewestFirst)
+}
+
+/// Filesystem enumeration has no recency guarantee. For the shallow fallback,
+/// prefer an exact filename or stem, then score names without a timestamp bonus.
+pub fn rank_profile(rows: Vec<Row>, request: &FileRequest, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
+    rank_rows(&[rows], request, profile, matcher, Order::Directory)
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    NewestFirst,
+    Directory,
+}
+
+fn rank_rows(
+    passes: &[Vec<Row>],
+    request: &FileRequest,
+    profile: &str,
+    matcher: &mut NameMatcher,
+    order: Order,
+) -> Vec<FileHit> {
     if request.limit == 0 || request.query.trim().is_empty() {
         return Vec::new();
     }
@@ -139,19 +161,37 @@ pub fn rank(passes: &[Vec<Row>], request: &FileRequest, profile: &str, matcher: 
             let Some((name_score, indices)) = matcher.score_indices(&pattern, &row.name, word_count) else {
                 continue;
             };
-            let recency = (CANDIDATES - position * CANDIDATES / per) as i64 / 4;
+            let (priority, recency) = match order {
+                Order::NewestFirst => (0, (CANDIDATES - position * CANDIDATES / per) as i64 / 4),
+                Order::Directory => {
+                    let query = request.query.trim();
+                    let exact = if same_component(&row.name, query) {
+                        2
+                    } else if !row.is_folder
+                        && row
+                            .name
+                            .rsplit_once('.')
+                            .is_some_and(|(stem, _)| same_component(stem, query))
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    (exact, 0)
+                }
+            };
             let base = i64::from(name_score) + recency;
-            if !scored.would_accept(&(base + USER_FOLDER_BONUS)) {
+            if !scored.would_accept(&(priority, base + USER_FOLDER_BONUS)) {
                 continue;
             }
             let (user_folder, depth) = location(&row.path, profile);
             let score = base + if user_folder { USER_FOLDER_BONUS } else { 0 } - 4 * depth.min(10) as i64;
-            if !scored.would_accept(&score) || (seen.is_none() && excluded(row, &request.exclude)) {
+            if !scored.would_accept(&(priority, score)) || (seen.is_none() && excluded(row, &request.exclude)) {
                 continue;
             }
             // Matcher scratch is reused on the next row. Save UTF-16 highlights
             // only on admission; leave names and paths borrowed until the end.
-            scored.consider(score, || (row, utf16_ranges(&row.name, indices)));
+            scored.consider((priority, score), || (row, utf16_ranges(&row.name, indices)));
         }
     }
     scored
@@ -177,7 +217,19 @@ pub fn excluded(row: &Row, exclude: &[String]) -> bool {
 fn is_excluded(path: &str, exclude: &[String]) -> bool {
     let mut components = path.trim_end_matches(SEPARATORS).rsplit(SEPARATORS);
     components.next().is_some_and(|name| name.starts_with('.'))
-        || components.any(|part| part.starts_with('.') || exclude.iter().any(|folder| same_component(folder, part)))
+        || components.any(|part| excluded_component(part, exclude))
+}
+
+/// Check a profile root before enumerating it. Unlike a same-named file,
+/// the final component of a directory is itself covered by exclusions.
+pub fn excluded_directory(path: &str, exclude: &[String]) -> bool {
+    path.trim_end_matches(SEPARATORS)
+        .split(SEPARATORS)
+        .any(|part| excluded_component(part, exclude))
+}
+
+fn excluded_component(part: &str, exclude: &[String]) -> bool {
+    part.starts_with('.') || exclude.iter().any(|folder| same_component(folder, part))
 }
 
 fn same_component(a: &str, b: &str) -> bool {
@@ -231,6 +283,56 @@ fn icon_key(row: &Row) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_order_does_not_hide_an_exact_name_or_stem() {
+        let mut rows: Vec<_> = (0..97)
+            .map(|i| Row {
+                name: format!("report-{i}.txt"),
+                path: format!("D:/user/Desktop/report-{i}.txt"),
+                is_folder: false,
+            })
+            .collect();
+        for (name, is_folder) in [("report.old", true), ("Report.pdf", false), ("REPORT", false)] {
+            rows.push(Row {
+                name: name.into(),
+                path: format!("D:/user/Documents/{name}"),
+                is_folder,
+            });
+        }
+        let request = FileRequest {
+            query: "report".into(),
+            limit: 2,
+            everything: false,
+            exclude: Arc::default(),
+        };
+        let hits = rank_profile(rows, &request, "D:/user", &mut NameMatcher::new());
+        assert_eq!(
+            hits.iter().map(|hit| hit.name.as_str()).collect::<Vec<_>>(),
+            ["REPORT", "Report.pdf"]
+        );
+    }
+
+    #[test]
+    fn skip_excluded_roots_before_opening_them_but_keep_like_named_files() {
+        let exclude = ["Documents".to_owned(), "café".to_owned()];
+        for path in [
+            r"C:\Users\Demo\DOCUMENTS",
+            "home/name/Documents/",
+            "home/.old/Desktop",
+            "d:/CAFÉ/sub",
+        ] {
+            assert!(excluded_directory(path, &exclude), "{path}");
+        }
+        assert!(!excluded_directory(r"C:\Users\Demo\My Documents", &exclude));
+        let row = Row {
+            name: "Documents".into(),
+            path: "d:/Downloads/Documents".into(),
+            is_folder: false,
+        };
+        assert!(!excluded(&row, &exclude));
+        assert!(excluded(&Row { is_folder: true, ..row }, &exclude));
+    }
 
     #[test]
     fn late_profile_hits_displace_earlier_candidates_but_equal_scores_do_not() {

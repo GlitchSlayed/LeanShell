@@ -250,7 +250,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
         if next.is_none() && index.is_none() && shown.as_ref().is_none_or(Vec::is_empty) && !request.cancelled() {
             let rows = fallback::scan(&request, &words, &profile);
             if !request.cancelled() {
-                let hits = rank(&[rows], &request.params, &profile, &mut matcher);
+                let hits = leanshell_core::file_search::rank_profile(rows, &request.params, &profile, &mut matcher);
                 // An empty final result must clear the launcher's waiting row.
                 if !output.send(&request, hits) {
                     return;

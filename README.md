@@ -63,7 +63,7 @@ Press **Ctrl+F** in Settings to find a control across all six pages. Try `panel 
 
 In Settings, **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through pages. **Ctrl+1** through **Ctrl+6** jump to a page in sidebar order. Use **Page Up/Down** or **Home/End** to scroll outside a text field. Use **Tab** or **Shift+Tab** to focus ordinary controls and **Enter** to activate one. **Space** works on toggles and choices. While editing, **Enter** applies the text and **Esc** discards the draft. System actions such as shell registration are deliberately outside the tab order.
 
-- **File search** can use a running Everything instance or the Windows Search index. A shallow scan of common profile folders provides limited fallback coverage. This is not a full-drive index.
+- **File search** can use a running Everything instance or the Windows Search index. Without an index, LeanShell checks the top level of Desktop, Documents, Downloads, Pictures, Videos and Music, taking turns between folders. It ranks up to 100 matching candidates, with exact names and file stems first.
 - **Updates** are automatic by default in supported standalone stable installs. Set `auto_update = "off"` to turn off scheduled checks. Package-managed installs use their package manager.
 - **Shell ownership** is separate from appearance. Choosing a panel, disabling the dock or setting an old `companion` value is not a safe preview mode.
 

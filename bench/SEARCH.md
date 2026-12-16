@@ -107,3 +107,11 @@ A Linux x86-64 harness on Rust 1.99.1 exercised the worker’s send path and the
 | Distinct extensions | 10,441 → 494 | 10,441 → 494 | 257 → 257 |
 
 The same harness cancelled 1,200 batches during lookup and reused the last delivered key without a second read. Run `cargo test --locked -p leanshell-core icons::files` for portable mixed-page pressure, retry, cancellation and rollover tests. Native icon production and display still need Windows verification.
+
+## Offline profile fallback
+
+If neither index is available, [the shallow scan](../src/files/fallback.rs) takes turns across Desktop, Documents, Downloads, Pictures, Videos and Music. It skips excluded roots before opening them. Each turn reads at most 16 entries per folder. The overall cap is still 100 **matching candidates**, not 100 directory reads. Eligible folders may now be open together. Since [directory order is not a timestamp](https://doc.rust-lang.org/std/fs/fn.read_dir.html), this path favors exact names, then exact stems, instead of giving earlier entries an assumed recency bonus. The indexed providers retain their existing ordering rules.
+
+A Rust 1.99.1 Linux fixture put 164 files named `Old-notes-report-{i}.tmp` on a temporary Desktop and one `Report-{folder}.md` in each other folder, plus `Documents/Report.pdf`. For `report`, [the prior scan](https://github.com/GlitchSlayed/LeanShell/commit/45ae479803fbf56519dd2dfe374dccd2100a2d3c) filled every slot from Desktop. The new scan included all six folders and ranked the PDF first. This is a bounded fallback, not a guarantee of finding every file. Another 105 uncapped scans kept the same candidate paths, types and order, before ranking.
+
+With 2,048 ASCII filenames in Documents and no matches, Rust allocation and reallocation calls during the scan fell from 6,160 to 4,114, or to 14 when Documents was excluded. These Linux counts include filesystem iteration, not Windows I/O timings. Run `cargo test --locked -p leanshell-core file_search` for ranking and exclusions, and `cargo test --locked -p leanshell files::fallback` on Windows for the temporary-folder tests.
