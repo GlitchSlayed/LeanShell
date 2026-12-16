@@ -4,6 +4,7 @@
 //! Strictly decoupled from Win32 platform types and UI drawing libraries.
 
 pub mod calc;
+pub mod catalogue;
 pub mod command;
 pub mod config;
 pub mod editor;

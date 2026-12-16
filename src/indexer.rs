@@ -7,7 +7,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use leanshell_core::catalogue::{AppSnapshot, Catalogue};
+use windows::Win32::Foundation::{E_UNEXPECTED, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
@@ -24,7 +25,7 @@ pub struct IconPixels {
 }
 
 pub enum IndexEvent {
-    Apps(Vec<AppEntry>),
+    Apps(AppSnapshot),
     Icons(Vec<(String, Arc<IconPixels>)>),
 }
 
@@ -61,11 +62,12 @@ fn worker(requests: Receiver<()>, events: Sender<IndexEvent>, icon_size: i32, no
             return;
         }
     };
-    let mut icons_loaded = HashSet::new();
+    let mut catalogue = Catalogue::default();
     while requests.recv().is_ok() {
         // One scan handles all pending requests.
         while requests.try_recv().is_ok() {}
 
+        // SAFETY: This worker owns its STA through enumeration and icon extraction.
         let items = match unsafe { enumerate_apps() } {
             Ok(items) => items,
             Err(e) => {
@@ -73,21 +75,21 @@ fn worker(requests: Receiver<()>, events: Sender<IndexEvent>, icon_size: i32, no
                 continue;
             }
         };
-        let apps = items.iter().map(|(app, _)| app.clone()).collect();
-        if events.send(IndexEvent::Apps(apps)).is_err() {
-            return;
+        let scan = catalogue.scan(items);
+        if let Some(update) = scan.update {
+            if events.send(IndexEvent::Apps(update)).is_err() {
+                return;
+            }
+            notify();
         }
-        notify();
 
         let mut batch = Vec::new();
-        for (app, item) in &items {
-            if icons_loaded.contains(&app.id) {
-                continue;
-            }
-            // Cache only loaded icons so the next rescan retries failed loads.
-            if let Some(pixels) = unsafe { load_icon(item, icon_size) } {
-                icons_loaded.insert(app.id.clone());
-                batch.push((app.id.clone(), Arc::new(pixels)));
+        for (index, item) in scan.pending {
+            // SAFETY: The shell item is live on the same STA that created it.
+            if let Some(pixels) = unsafe { load_icon(&item, icon_size) }
+                && let Some(id) = catalogue.mark_loaded(index)
+            {
+                batch.push((id.to_owned(), Arc::new(pixels)));
             }
             if batch.len() >= 32 {
                 if events.send(IndexEvent::Icons(std::mem::take(&mut batch))).is_err() {
@@ -112,10 +114,15 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
         loop {
             let mut slot = [None];
             let mut fetched = 0;
-            if items.Next(&mut slot, Some(&mut fetched)).is_err() || fetched == 0 {
+            // Zero fetched is normal exhaustion. An error is not: don't
+            // replace the last good catalogue with a partial enumeration.
+            items.Next(&mut slot, Some(&mut fetched))?;
+            if fetched == 0 {
                 break;
             }
-            let Some(item) = slot[0].take() else { break };
+            let item = slot[0]
+                .take()
+                .ok_or_else(|| windows::core::Error::from_hresult(E_UNEXPECTED))?;
             let Some(name) = display_name(&item, SIGDN_NORMALDISPLAY) else {
                 continue;
             };
@@ -125,7 +132,7 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
                 continue;
             };
             if id.starts_with(r"shell:AppsFolder\") {
-                id = id.strip_prefix(r"shell:AppsFolder\").unwrap().to_string();
+                id.drain(..r"shell:AppsFolder\".len());
             }
             if !is_launchable(&name, &id) || !seen.insert(id.clone()) {
                 continue;
@@ -153,7 +160,6 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
                 add_tool_shortcuts(std::path::Path::new(&path), &mut apps, &mut seen);
             }
         }
-        apps.sort_by_key(|(app, _)| app.name.to_lowercase());
         Ok(apps)
     }
 }

@@ -297,7 +297,7 @@ pub fn run() -> Result<()> {
             drag_press: None,
             drag_consumed: false,
             slider_drag: None,
-            apps: Vec::new(),
+            apps: Arc::default(),
             icons: HashMap::new(),
             history: History::load(),
             indexer: Indexer::spawn(hwnd, WM_APP_INDEX, events_tx, icon_size),
@@ -475,7 +475,7 @@ struct Launcher {
     /// value last sent for it.
     slider_drag: Option<(String, Option<u32>)>,
 
-    apps: Vec<AppEntry>,
+    apps: Arc<[AppEntry]>,
     icons: HashMap<String, Arc<IconPixels>>,
     history: History,
     indexer: Indexer,
@@ -2070,8 +2070,12 @@ impl Launcher {
         let mut icons_changed = false;
         while let Ok(event) = self.index_events.try_recv() {
             match event {
-                IndexEvent::Apps(apps) => {
-                    self.apps = apps;
+                IndexEvent::Apps(snapshot) => {
+                    self.apps = snapshot.entries;
+                    for id in snapshot.retired {
+                        self.icons.remove(&id);
+                        self.renderer.remove_icon(&id);
+                    }
                     apps_changed = true;
                 }
                 IndexEvent::Icons(icons) => {
