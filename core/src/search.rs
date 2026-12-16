@@ -1,5 +1,7 @@
 //! Search grammar, matching, ranking, and query parsing.
 
+use std::cmp::Reverse;
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 
@@ -205,6 +207,43 @@ impl<'a> FileScope<'a> {
     }
 }
 
+/// Stable descending selection for a small result list. Equal keys retain catalogue
+/// order. Only construct a row (paths, icon keys, UTF-16 ranges) if it enters the list.
+struct TopMatches<K, V> {
+    entries: Vec<(K, V)>,
+    limit: usize,
+}
+
+impl<K: Ord, V> TopMatches<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            limit,
+        }
+    }
+
+    fn consider(&mut self, key: K, build: impl FnOnce() -> V) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.entries.len() == self.limit {
+            if self.entries.last().is_some_and(|(last, _)| *last >= key) {
+                return;
+            }
+            self.entries.pop();
+        } else if self.entries.is_empty() {
+            // One bounded allocation on the first hit; no scratch list for a miss.
+            self.entries.reserve_exact(self.limit.min(MAX_APP_RESULTS));
+        }
+        let pos = self.entries.partition_point(|(k, _)| *k >= key);
+        self.entries.insert(pos, (key, build()));
+    }
+
+    fn into_values(self) -> impl Iterator<Item = V> {
+        self.entries.into_iter().map(|(_, value)| value)
+    }
+}
+
 pub struct NameMatcher {
     matcher: Matcher,
     buf: Vec<char>,
@@ -236,11 +275,19 @@ impl NameMatcher {
     /// inside a word once, as file names often hide words mid-word
     /// (`2024 report` in `Q32024_bugreporting.pdf`).
     pub fn score_words(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, Vec<(u32, u32)>)> {
+        let score = self.match_indices(pattern, text, words)?;
+        Some((score, utf16_ranges(text, &self.indices)))
+    }
+
+    /// Retain the winning indices in scratch space; the caller can skip the
+    /// UTF-16 conversion entirely for aliases and off-screen candidates.
+    fn match_indices(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<u32> {
         self.indices.clear();
-        let score = pattern.indices(haystack(text, &mut self.buf), &mut self.matcher, &mut self.indices)?;
+        let chars = haystack(text, &mut self.buf);
+        let score = pattern.indices(chars, &mut self.matcher, &mut self.indices)?;
         self.indices.sort_unstable();
         self.indices.dedup();
-        clean_runs(text, &self.indices, words.max(1)).then(|| (score, utf16_ranges(text, &self.indices)))
+        clean_runs(chars, &self.indices, words.max(1)).then_some(score)
     }
 }
 
@@ -345,42 +392,53 @@ impl Searcher {
     ) -> impl Iterator<Item = (&'a AppEntry, Vec<(u32, u32)>)> {
         let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
         let lower = query.to_lowercase();
-        let mut scored: Vec<_> = apps
-            .iter()
-            .filter_map(|app| {
-                let name = app.name.to_lowercase();
-                let mut best = self.names.score(&pattern, &app.name).map(|(score, highlights)| {
-                    (
-                        name == lower,
-                        score + if name.starts_with(&lower) { 40 } else { 0 },
-                        highlights,
-                    )
-                });
-                // Aliases are literal prefixes only: no fuzzy path/extension matches.
-                for alias in &app.aliases {
-                    if !alias.starts_with(&lower) {
-                        continue;
-                    }
-                    if let Some((score, _)) = self.names.score(&pattern, alias) {
-                        let candidate = (alias == &lower, score + 40, Vec::new());
-                        if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
-                            best = Some(candidate);
-                        }
-                    }
-                }
-                let (exact, score, highlights) = best?;
-                Some((exact, score + history.boost(&app.id, now), app, highlights))
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then(a.2.name.len().cmp(&b.2.name.len()))
-        });
-        scored
-            .into_iter()
-            .take(MAX_APP_RESULTS)
-            .map(|(_, _, app, highlights)| (app, highlights))
+        let mut scored = TopMatches::new(MAX_APP_RESULTS.min(apps.len()));
+        for app in apps {
+            // Alias matches are literal prefixes only, and never highlight the
+            // display name. Score names last so their indices survive until admission.
+            let alias = app
+                .aliases
+                .iter()
+                .filter(|alias| alias.starts_with(&lower))
+                .filter_map(|alias| {
+                    self.names
+                        .match_indices(&pattern, alias, 1)
+                        .map(|score| (alias == &lower, score + 40))
+                })
+                .max();
+            let name = self.names.match_indices(&pattern, &app.name, 1).map(|score| {
+                let (exact, prefix) = literal_match(&app.name, &lower);
+                (exact, score + if prefix { 40 } else { 0 })
+            });
+            let Some((exact, score)) = name.max(alias) else {
+                continue;
+            };
+            let key = (exact, score + history.boost(&app.id, now), Reverse(app.name.len()));
+            scored.consider(key, || {
+                // Names win ties with aliases, including their highlights.
+                let highlights = if name >= alias {
+                    utf16_ranges(&app.name, &self.names.indices)
+                } else {
+                    Vec::new()
+                };
+                (app, highlights)
+            });
+        }
+        scored.into_values()
+    }
+}
+
+fn literal_match(name: &str, lower: &str) -> (bool, bool) {
+    if name.is_ascii() {
+        let prefix = name
+            .as_bytes()
+            .get(..lower.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(lower.as_bytes()));
+        (prefix && name.len() == lower.len(), prefix)
+    } else {
+        // Preserve full-string Unicode case mapping, including contextual final sigma.
+        let folded = name.to_lowercase();
+        (folded == lower, folded.starts_with(lower))
     }
 }
 
@@ -390,13 +448,14 @@ pub fn recent_apps<'a>(
     now: u64,
     limit: usize,
 ) -> impl Iterator<Item = &'a AppEntry> {
-    let mut recent: Vec<_> = apps
-        .iter()
-        .map(|app| (history.boost(&app.id, now), app))
-        .filter(|(boost, _)| *boost > 0)
-        .collect();
-    recent.sort_by_key(|&(boost, _)| std::cmp::Reverse(boost));
-    recent.into_iter().take(limit).map(|(_, app)| app)
+    let mut recent = TopMatches::new(limit.min(apps.len()));
+    for app in apps {
+        let boost = history.boost(&app.id, now);
+        if boost > 0 {
+            recent.consider(boost, || app);
+        }
+    }
+    recent.into_values()
 }
 
 pub fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
@@ -435,21 +494,30 @@ fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
 }
 
 pub fn is_clean_match(text: &str, char_indices: &[u32]) -> bool {
-    clean_runs(text, char_indices, 1)
+    clean_runs(haystack(text, &mut Vec::new()), char_indices, 1)
 }
 
-fn clean_runs(text: &str, char_indices: &[u32], allowed: usize) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let word_start = |i: usize| {
-        i == 0 || !chars[i - 1].is_alphanumeric() || (chars[i - 1].is_lowercase() && chars[i].is_uppercase())
-    };
-    let mid_word_runs = char_indices
-        .iter()
-        .enumerate()
-        .filter(|&(n, &i)| n == 0 || char_indices[n - 1] + 1 != i)
-        .filter(|&(_, &i)| !word_start(i as usize))
-        .count();
-    mid_word_runs <= allowed
+/// Indices are sorted and distinct. Use the matcher's existing buffer instead
+/// of allocating and walking another Vec<char> for every candidate.
+fn clean_runs(chars: Utf32Str<'_>, char_indices: &[u32], allowed: usize) -> bool {
+    let mut previous = None;
+    let mut runs = 0;
+    for &i in char_indices {
+        if i as usize >= chars.len() {
+            return false;
+        }
+        if i > 0 && previous != Some(i - 1) {
+            let before = chars.get(i - 1);
+            if before.is_alphanumeric() && !(before.is_lowercase() && chars.get(i).is_uppercase()) {
+                runs += 1;
+                if runs > allowed {
+                    return false;
+                }
+            }
+        }
+        previous = Some(i);
+    }
+    true
 }
 
 pub fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
@@ -457,6 +525,9 @@ pub fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
     let mut wanted = char_indices.iter().peekable();
     let mut offset = 0u32;
     for (i, c) in text.chars().enumerate() {
+        if wanted.peek().is_none() {
+            break;
+        }
         let len = c.len_utf16() as u32;
         if wanted.next_if(|&&w| w as usize == i).is_some() {
             match ranges.last_mut() {
@@ -521,6 +592,41 @@ mod tests {
             id: name.into(),
             path: None,
         }
+    }
+
+    #[test]
+    fn bounded_selection_matches_a_stable_full_sort_and_skips_losing_rows() {
+        let mut seed = 7_u32;
+        for limit in [0, 1, 2, 8, 20, 40, 80, 4096] {
+            let mut all = Vec::new();
+            let mut top = TopMatches::new(limit);
+            for index in 0..2000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = (seed % 3, (seed >> 8) % 15, Reverse((seed >> 16) % 8));
+                all.push((key, index));
+                top.consider(key, || index);
+                assert!(top.entries.len() <= limit);
+            }
+            all.sort_by_key(|(k, _)| Reverse(*k));
+            assert_eq!(top.entries, all[..limit.min(all.len())]);
+        }
+        let mut best = TopMatches::new(1);
+        best.consider(8, || 1);
+        best.consider(8, || panic!("equal score cannot displace the first row"));
+        best.consider(7, || panic!("unseen results must not allocate display data"));
+    }
+
+    #[test]
+    fn clean_runs_respects_unicode_boundaries_and_invalid_offsets() {
+        assert!(is_clean_match("7-Zip", &[0, 2]));
+        assert!(is_clean_match("aÉcole Καφές", &[1, 7]));
+        assert!(is_clean_match("VisualStudioCode", &[0, 6, 12]));
+        assert!(!is_clean_match("Recorder", &[1, 4]));
+        assert!(!is_clean_match("a", &[u32::MAX]));
+        assert!(!is_clean_match("", &[0]));
+        assert!(is_clean_match("", &[]));
+        assert_eq!(literal_match("ΟΣ", "ος"), (true, true));
+        assert_eq!(literal_match("İstanbul", "i\u{307}"), (false, true));
     }
 
     #[test]
