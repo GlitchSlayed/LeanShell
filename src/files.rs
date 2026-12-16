@@ -579,8 +579,22 @@ struct RowBuffer {
 }
 
 impl Column {
-    fn text(&self) -> String {
-        String::from_utf16_lossy(&self.value[..(self.length / 2).min(MAX_CHARS)])
+    fn text(&self) -> Option<String> {
+        leanshell_core::file_search::indexed_text(self.status == DBSTATUS_S_OK.0 as u32, self.length, &self.value)
+    }
+}
+
+impl RowBuffer {
+    /// A successful GetData does not guarantee every bound column succeeded.
+    /// Never apply a previous row's name or type to the current path.
+    fn read(&self) -> Option<Row> {
+        let path = item_url_to_path(&self.path.text()?)?;
+        let name = self.name.text()?;
+        Some(Row {
+            path,
+            name,
+            is_folder: self.item_type.text().as_deref() == Some("Directory"),
+        })
     }
 }
 
@@ -665,20 +679,9 @@ impl Index {
                     if rowset
                         .GetData(row, handle, (&mut *buffer as *mut RowBuffer).cast())
                         .is_ok()
+                        && let Some(entry) = buffer.read()
                     {
-                        // A truncated URL could point at a different file. Do not
-                        // convert missing, truncated or otherwise failed values.
-                        if buffer.path.status != DBSTATUS_S_OK.0 as u32 {
-                            continue;
-                        }
-                        let Some(path) = item_url_to_path(&buffer.path.text()) else {
-                            continue;
-                        };
-                        rows.push(Row {
-                            name: buffer.name.text(),
-                            path,
-                            is_folder: buffer.item_type.text() == "Directory",
-                        });
+                        rows.push(entry);
                     }
                 }
                 let _ = rowset.ReleaseRows(
@@ -807,6 +810,36 @@ fn sql(words: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_column_failure_never_reuses_a_previous_file_or_type() {
+        let field = |text: &str| {
+            let mut value = [0u16; MAX_CHARS];
+            let units: Vec<_> = text.encode_utf16().collect();
+            value[..units.len()].copy_from_slice(&units);
+            Column {
+                status: DBSTATUS_S_OK.0 as u32,
+                length: units.len() * 2,
+                value,
+            }
+        };
+        let mut row = RowBuffer {
+            path: field("file:C:/docs"),
+            name: field("docs"),
+            item_type: field("Directory"),
+        };
+        assert!(row.read().unwrap().is_folder);
+        for bad in [DBSTATUS_S_ISNULL, DBSTATUS_S_TRUNCATED, DBSTATUS_E_UNAVAILABLE] {
+            row.item_type.status = bad.0 as u32;
+            assert!(!row.read().unwrap().is_folder);
+            row.name.status = bad.0 as u32;
+            assert!(row.read().is_none());
+            row.name.status = DBSTATUS_S_OK.0 as u32;
+            row.path.status = bad.0 as u32;
+            assert!(row.read().is_none());
+            row.path.status = DBSTATUS_S_OK.0 as u32;
+        }
+    }
 
     #[test]
     fn item_urls_become_absolute_windows_paths() {

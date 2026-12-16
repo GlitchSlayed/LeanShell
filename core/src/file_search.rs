@@ -1,8 +1,23 @@
-//! Identity for asynchronous file searches. A repeated string is not a repeated
-//! request: a stale first pass may arrive after typing A → B → A.
+//! Asynchronous file-search requests and validation of indexed values.
 
 use std::sync::Arc;
 
+/// Search providers can reuse a UTF-16 buffer across rows. Only a complete,
+/// nonempty value is usable as a file name, URL or item type. The byte count
+/// excludes the terminator. Never repair invalid units into a different path.
+pub fn indexed_text(complete: bool, byte_len: usize, buffer: &[u16]) -> Option<String> {
+    if !complete || byte_len == 0 || !byte_len.is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let len = byte_len / size_of::<u16>();
+    if buffer.get(len) != Some(&0) || buffer[..len].contains(&0) {
+        return None;
+    }
+    String::from_utf16(&buffer[..len]).ok()
+}
+
+/// Repeated text does not mean the same request: an old first pass could
+/// arrive after typing A → B → A.
 #[derive(Debug)]
 pub struct FileRequest {
     pub query: String,
@@ -55,6 +70,30 @@ impl ActiveSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_truncated_columns_cannot_reuse_a_previous_rows_text() {
+        let buffer: Vec<_> = "Directory".encode_utf16().chain([0]).collect();
+        assert_eq!(indexed_text(true, 18, &buffer).as_deref(), Some("Directory"));
+        assert_eq!(indexed_text(false, 18, &buffer), None);
+        for invalid_len in [0, 17, 16, 20, 2048, usize::MAX - 1] {
+            assert_eq!(indexed_text(true, invalid_len, &buffer), None);
+        }
+    }
+
+    #[test]
+    fn indexed_names_require_complete_utf16_without_interior_nuls() {
+        let name = "Résumé 📁.txt";
+        let buffer: Vec<_> = name.encode_utf16().chain([0, 7, 8]).collect();
+        assert_eq!(
+            indexed_text(true, (buffer.len() - 3) * 2, &buffer).as_deref(),
+            Some(name)
+        );
+        assert_eq!(indexed_text(true, 2, &[0xd83d, 0]), None);
+        assert_eq!(indexed_text(true, 4, &[65, 0, 0]), None);
+        assert_eq!(indexed_text(true, 2, &[65]), None);
+        assert_eq!(indexed_text(true, 2, &[]), None);
+    }
 
     #[test]
     fn old_results_cannot_reappear_after_retyping_the_same_text() {
