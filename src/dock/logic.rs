@@ -122,22 +122,51 @@ pub fn width_scaled(running: usize, scale: f32) -> f32 {
     width(running) * scale
 }
 
-/// Computes the number of app slots that fit in `mon_span` physical pixels at `scale` DPI and
-/// `layout_scale` icon size, accounting for status parts width and an optional divider.
-///
-/// For horizontal panels/dock: pass the monitor **width** as `mon_span`.
-/// For vertical panels (Left/Right edge): pass the monitor **height** as `mon_span`.
-/// This function is the shared source of truth so both the platform code and unit tests use the
-/// same formula, avoiding drift between them.
-pub fn capacity_from_span(mon_span: i32, scale: f32, layout_scale: f32, parts_width: f32, has_divider: bool) -> usize {
-    let status = parts_width
-        + if has_divider {
-            separator_width(layout_scale)
+/// Main-axis coordinates in device-independent pixels. The end of a
+/// vertical panel is the bottom, not the right edge of the monitor.
+#[derive(Clone, Copy)]
+pub struct PanelSpan {
+    span: f32,
+    pub parts_start: f32,
+}
+
+impl PanelSpan {
+    pub fn new(span: f32, parts: &[Part], scale: f32) -> Self {
+        let parts_start = span - (PANEL_END_PAD + status_width(parts) - SEPARATOR) * scale;
+        Self { span, parts_start }
+    }
+
+    fn apps_end(self, scale: f32) -> f32 {
+        self.parts_start - separator_width(scale)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SlotBudget {
+    pub panel: bool,
+    pub show_search: bool,
+    pub has_divider: bool,
+}
+
+impl SlotBudget {
+    /// Use the actual physical panel margins, then do all layout in DIPs.
+    /// The search tile takes a slot, but does not count toward app capacity.
+    pub fn capacity(self, mon_span: i32, dpi_scale: f32, scale: f32, parts: &[Part]) -> usize {
+        let span = if self.panel {
+            let margins = 2.0 * (margin(scale) * dpi_scale).round();
+            PanelSpan::new((mon_span as f32 - margins) / dpi_scale, parts, scale).apps_end(scale)
+        } else {
+            mon_span as f32 / dpi_scale - pad(scale) - status_width_scaled(parts, scale)
+        };
+        let available = span - 2.0 * pad(scale) - if self.show_search { slot(scale) } else { 0.0 };
+        // A lone app never has a pin divider. Do not lose its only slot.
+        let gap = if self.has_divider && available >= 2.0 * slot(scale) {
+            separator_width(scale)
         } else {
             0.0
         };
-    let available = mon_span as f32 / scale - 8.0 * layout_scale - status;
-    ((available - 2.0 * pad(layout_scale) - separator_width(layout_scale)) / slot(layout_scale)).max(0.0) as usize
+        ((available - gap) / slot(scale)).max(0.0) as usize
+    }
 }
 
 pub fn left(index: usize) -> f32 {
@@ -170,7 +199,7 @@ pub struct AppLayout {
     pub count: usize,
     pub pinned: usize,
     pub show_search: bool,
-    pub panel_width: Option<f32>,
+    pub panel: Option<PanelSpan>,
     pub center_apps: bool,
     pub vertical: bool,
 }
@@ -190,10 +219,12 @@ impl AppLayout {
     }
     pub fn offset_x(self, scale: f32) -> f32 {
         if self.center_apps
-            && let Some(pw) = self.panel_width
+            && let Some(panel) = self.panel
         {
             let total = self.width(scale);
-            ((pw - total) / 2.0).max(pad(scale))
+            // Center on the physical panel until doing so would cover status controls.
+            let centered = (panel.span - total) / 2.0;
+            centered.min(panel.apps_end(scale) - total).max(0.0)
         } else {
             0.0
         }
@@ -223,27 +254,21 @@ impl AppLayout {
             .find(|&i| (self.left(i, scale)..self.left(i, scale) + slot(scale)).contains(&main))
     }
     pub fn part_left(self, part: Part, parts: &[Part], scale: f32) -> Option<f32> {
-        if let Some(pw) = self.panel_width {
+        if let Some(panel) = self.panel {
             let index = parts.iter().position(|&p| p == part)?;
             let offset: f32 = parts[..index].iter().map(|p| p.width_scaled(scale)).sum();
-            let end_pad = PANEL_END_PAD * scale;
-            let parts_w: f32 = parts.iter().map(|p| p.width_scaled(scale)).sum();
-            let parts_start = pw - end_pad - parts_w;
-            Some(parts_start + offset)
+            Some(panel.parts_start + offset)
         } else {
             part_left_scaled(part, self.count, parts, scale).map(|x| x + (self.gap() - self.search_shift()) * scale)
         }
     }
     pub fn part_hit(self, x: f32, y: f32, parts: &[Part], scale: f32) -> Option<Part> {
         let (cross, main) = if self.vertical { (x, y) } else { (y, x) };
-        if let Some(pw) = self.panel_width {
-            let end_pad = PANEL_END_PAD * scale;
-            let parts_w: f32 = parts.iter().map(|p| p.width_scaled(scale)).sum();
-            let parts_start = pw - end_pad - parts_w;
-            if main < parts_start || main > pw - end_pad || !(0.0..height(scale)).contains(&cross) {
+        if let Some(panel) = self.panel {
+            if main < panel.parts_start || main >= panel.span || !(0.0..height(scale)).contains(&cross) {
                 return None;
             }
-            let mut left = parts_start;
+            let mut left = panel.parts_start;
             for &part in parts {
                 let right = left + part.width_scaled(scale);
                 if (left..right).contains(&main) {
@@ -419,7 +444,6 @@ pub fn status_width(parts: &[Part]) -> f32 {
     SEPARATOR + parts.iter().map(|part| part.width()).sum::<f32>()
 }
 
-#[allow(dead_code)]
 pub fn status_width_scaled(parts: &[Part], scale: f32) -> f32 {
     status_width(parts) * scale
 }
@@ -514,25 +538,76 @@ mod tests {
     #[test]
     fn vertical_capacity_bounded_by_height_not_width() {
         let parts = parts(None, true, true);
-        let parts_w = status_width(&parts);
-        // 1920×1080, 96 DPI, default icon size (scale=1.0, layout_scale=1.0)
-        let scale = 1.0_f32;
-        let layout_scale = layout_scale(DEFAULT_APP_ICON_SIZE);
-
-        let horiz = capacity_from_span(1920, scale, layout_scale, parts_w, false);
-        let vert = capacity_from_span(1080, scale, layout_scale, parts_w, false);
+        let budget = SlotBudget {
+            panel: true,
+            show_search: true,
+            has_divider: false,
+        };
+        let horiz = budget.capacity(1920, 1.0, 1.0, &parts);
+        let vert = budget.capacity(1080, 1.0, 1.0, &parts);
 
         // Horizontal spans more than vertical on a landscape monitor
         assert!(
             horiz > vert,
             "horizontal capacity {horiz} should exceed vertical {vert} on a 1920×1080 monitor"
         );
-        // Vertical capacity must not exceed what fits in 1080px
-        // With default slot=48dip, pad=8dip: (1080 - 8 - status_w - 2*8 - 9) / 48 ≈ 20
-        assert!(
-            vert <= 25,
-            "vertical panel should admit ≤25 slots on a 1080-high monitor, got {vert}"
-        );
+        assert_eq!(vert, 16);
+    }
+
+    #[test]
+    fn centered_panel_keeps_status_clickable_at_capacity() {
+        let parts = parts(Some(MAX_INLINE), true, true);
+        for show_search in [false, true] {
+            let budget = SlotBudget {
+                panel: true,
+                show_search,
+                has_divider: true,
+            };
+            for scale in [0.75, 1.0, 1.25] {
+                for dpi in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let n = budget.capacity(1440, dpi, scale, &parts);
+                    let span = (1440.0 - 2.0 * (margin(scale) * dpi).round()) / dpi;
+                    let panel = PanelSpan::new(span, &parts, scale);
+                    for vertical in [true, false] {
+                        let layout = AppLayout {
+                            count: n,
+                            pinned: 1.min(n),
+                            show_search,
+                            panel: Some(panel),
+                            center_apps: true,
+                            vertical,
+                        };
+                        for i in layout.first_slot()..=n {
+                            let end = layout.left(i, scale) + slot(scale);
+                            assert!(end <= panel.parts_start);
+                            let main = end - slot(scale) / 2.0;
+                            let (x, y) = if vertical { (10.0, main) } else { (main, 10.0) };
+                            assert_eq!(layout.hit(x, y, scale), Some(i));
+                            assert_eq!(layout.part_hit(x, y, &parts, scale), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_budget_reserves_only_the_controls_that_fit() {
+        let parts = parts(None, false, false);
+        let budget = SlotBudget {
+            panel: false,
+            show_search: true,
+            has_divider: true,
+        };
+        let one = (3.0 * PAD + status_width(&parts) + 2.0 * SLOT) as i32;
+        assert_eq!(budget.capacity(one - 1, 1.0, 1.0, &parts), 0);
+        assert_eq!(budget.capacity(one, 1.0, 1.0, &parts), 1);
+        let no_search = SlotBudget {
+            show_search: false,
+            ..budget
+        };
+        assert_eq!(no_search.capacity(one + SEPARATOR as i32, 1.0, 1.0, &parts), 2);
+        assert_eq!(no_search.capacity(0, 1.0, 1.0, &parts), 0);
     }
 
     #[test]
@@ -552,7 +627,7 @@ mod tests {
                     count,
                     pinned,
                     show_search: true,
-                    panel_width: None,
+                    panel: None,
                     center_apps: false,
                     vertical: false,
                 };
@@ -598,7 +673,7 @@ mod tests {
                     count,
                     pinned,
                     show_search: true,
-                    panel_width: Some(1920.0),
+                    panel: Some(PanelSpan::new(1920.0, &parts, scale)),
                     center_apps: false,
                     vertical: false,
                 };
@@ -616,7 +691,7 @@ mod tests {
                     count,
                     pinned,
                     show_search: true,
-                    panel_width: Some(1920.0),
+                    panel: Some(PanelSpan::new(1920.0, &parts, scale)),
                     center_apps: true,
                     vertical: false,
                 };
@@ -636,7 +711,7 @@ mod tests {
                 count: 3,
                 pinned: 1,
                 show_search: true,
-                panel_width: Some(1080.0),
+                panel: Some(PanelSpan::new(1080.0, &parts, scale)),
                 center_apps: false,
                 vertical: true,
             };

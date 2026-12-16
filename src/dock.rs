@@ -1160,12 +1160,24 @@ impl State {
         }
     }
 
+    fn slot_budget(&self) -> logic::SlotBudget {
+        logic::SlotBudget {
+            panel: self.display_mode == DisplayMode::Panel,
+            show_search: self.show_search,
+            has_divider: !self.pinned.is_empty() && self.items.len() > self.pinned.len(),
+        }
+    }
+
     fn app_layout(&self) -> logic::AppLayout {
         let is_vert = self.is_effective_vertical();
-        let panel_width = if self.display_mode == DisplayMode::Panel {
+        let panel = if self.display_mode == DisplayMode::Panel {
             let scale = self.dpi as f32 / 96.0;
             let span = if is_vert { self.height } else { self.width };
-            Some(span as f32 / scale)
+            Some(logic::PanelSpan::new(
+                span as f32 / scale,
+                &self.parts(),
+                logic::layout_scale(self.app_icon_size),
+            ))
         } else {
             None
         };
@@ -1173,7 +1185,7 @@ impl State {
             count: self.count(),
             pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
             show_search: self.show_search,
-            panel_width,
+            panel,
             center_apps: self.display_mode == DisplayMode::Panel && self.panel_align == PanelAlign::Center,
             vertical: is_vert,
         }
@@ -1382,9 +1394,7 @@ impl State {
                     (upper.left + margin)..(upper.right - margin)
                 } else {
                     let parts = self.parts();
-                    let has_divider = !self.pinned.is_empty() && self.items.len() > self.pinned.len();
-                    let capacity =
-                        logic::capacity_from_span(mon_w, scale, layout_scale, logic::status_width(&parts), has_divider);
+                    let capacity = self.slot_budget().capacity(mon_w, scale, layout_scale, &parts);
                     let scroll = self.scroll.min(self.items.len().saturating_sub(capacity));
                     let count = self.items.len().saturating_sub(scroll).min(capacity);
                     let pinned = self.pinned.len().saturating_sub(scroll).min(count);
@@ -1392,7 +1402,7 @@ impl State {
                         count,
                         pinned,
                         show_search: self.show_search,
-                        panel_width: None,
+                        panel: None,
                         center_apps: false,
                         vertical: false,
                     };
@@ -1684,9 +1694,7 @@ impl State {
             } else {
                 info.rcMonitor.right - info.rcMonitor.left
             };
-            let has_divider = !self.pinned.is_empty() && self.items.len() > self.pinned.len();
-            self.capacity =
-                logic::capacity_from_span(mon_span, scale, layout_scale, logic::status_width(&parts), has_divider);
+            self.capacity = self.slot_budget().capacity(mon_span, scale, layout_scale, &parts);
             self.scroll = self.scroll.min(self.items.len().saturating_sub(self.capacity));
             self.prepare_visible_artwork();
             let height = (logic::height(layout_scale) * scale).round() as i32;

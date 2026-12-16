@@ -990,11 +990,8 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     target
         .tray
         .retain(|key, _| frame.tray.iter().any(|shown| shown.icon.key() == *key));
-    let sep_x = if let Some(pw) = frame.layout.panel_width {
-        let end_pad = logic::PANEL_END_PAD * frame.layout_scale;
-        let parts_w: f32 = parts.iter().map(|p| p.width_scaled(frame.layout_scale)).sum();
-        let parts_start = pw - end_pad - parts_w;
-        parts_start - logic::pad(frame.layout_scale) - logic::separator_width(frame.layout_scale) / 2.0
+    let sep_x = if let Some(panel) = frame.layout.panel {
+        panel.parts_start - logic::pad(frame.layout_scale) - logic::separator_width(frame.layout_scale) / 2.0
     } else {
         frame.layout.width(frame.layout_scale) - logic::pad(frame.layout_scale)
             + logic::separator_width(frame.layout_scale) / 2.0
