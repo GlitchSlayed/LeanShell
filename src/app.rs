@@ -2237,8 +2237,8 @@ impl Launcher {
             return;
         }
         if self.surface.is_some() {
-            if let Some(index) = self.widget_at(x, y) {
-                self.focus_widget(index);
+            if let Some((index, _, _)) = self.widget_hit(x, y) {
+                self.point_widget(index);
             }
             return;
         }
@@ -2534,22 +2534,35 @@ impl Launcher {
         let view_h = self.view_height();
         if let Some(open) = &mut self.surface {
             let max = (nav::content_height(&open.rects) - view_h).max(0.0);
-            if let Some(rect) = open.rects.get(open.focus) {
-                open.scroll = nav::scroll_to(rect, open.scroll, view_h);
+            if let Some((rect, widget)) = open.rects.get(open.focus).zip(open.widgets.get(open.focus)) {
+                let focused = nav::focus_rect(widget, rect, open.stop, view_h);
+                open.scroll = nav::scroll_to(&focused, open.scroll, view_h);
             }
             open.scroll = open.scroll.clamp(0.0, max);
         }
     }
 
-    fn focus_widget(&mut self, index: usize) {
+    fn set_widget_focus(&mut self, index: usize) -> bool {
         let Some(open) = &mut self.surface else {
-            return;
+            return false;
         };
         if index == open.focus || index >= open.widgets.len() {
-            return;
+            return false;
         }
         open.focus = index;
         open.stop = open.widgets[index].first_stop();
+        true
+    }
+
+    /// Hover should never move a scrolled control away from the pointer.
+    fn point_widget(&mut self, index: usize) {
+        if self.set_widget_focus(index) {
+            self.invalidate();
+        }
+    }
+
+    fn focus_widget(&mut self, index: usize) {
+        self.set_widget_focus(index);
         self.scroll_surface_to_focus();
         self.invalidate();
     }
@@ -2647,6 +2660,7 @@ impl Launcher {
                         if let Some(open) = &mut self.surface {
                             open.stop = (open.stop as i32 + step) as usize;
                         }
+                        self.scroll_surface_to_focus();
                         self.invalidate();
                     }
                     _ => {
@@ -2691,31 +2705,23 @@ impl Launcher {
         let scale = 96.0 / self.dpi as f32;
         let (ox, oy) = crate::render::surface_origin(self.bottom());
         let (x, y) = (x as f32 * scale, y as f32 * scale);
-        if y < oy || y > oy + self.view_height() {
+        if y < oy || y >= oy + self.view_height() {
             return None;
         }
         Some((x - ox, y - oy + open.scroll))
     }
 
-    fn widget_at(&self, x: i32, y: i32) -> Option<usize> {
+    fn widget_hit(&self, x: i32, y: i32) -> Option<(usize, f32, f32)> {
         let (sx, sy) = self.surface_point(x, y)?;
-        self.surface.as_ref()?.rects.iter().position(|r| r.contains(sx, sy))
+        let index = self.surface.as_ref()?.rects.iter().position(|r| r.contains(sx, sy))?;
+        Some((index, sx, sy))
     }
 
     fn on_surface_click(&mut self, x: i32, y: i32) {
-        let Some(index) = self.widget_at(x, y) else {
+        let Some((index, sx, sy)) = self.widget_hit(x, y) else {
             return;
         };
-        self.focus_widget(index);
-        let scale = 96.0 / self.dpi as f32;
-        let stop = self
-            .renderer
-            .stop_at(x as f32 * scale, y as f32 * scale)
-            .filter(|(widget, _)| *widget == index)
-            .map(|(_, stop)| stop);
-        if self.surface_point(x, y).is_none() {
-            return;
-        }
+        self.point_widget(index);
         let Some(open) = &mut self.surface else {
             return;
         };
@@ -2728,8 +2734,9 @@ impl Launcher {
                 }
             }
             Input::Choice { .. } | Input::Buttons { .. } => {
-                if let Some(stop) = stop {
+                if let Some(stop) = nav::stop_at(&open.widgets[index], &open.rects[index], sx, sy) {
                     open.stop = stop;
+                    self.invalidate();
                     self.activate_surface();
                 }
             }
@@ -2740,7 +2747,7 @@ impl Launcher {
     /// Starts dragging a slider pressed at window point (`x`, `y`): it jumps
     /// to the press and follows the mouse until the button comes up.
     fn press_slider(&mut self, x: i32, y: i32) -> bool {
-        let Some(index) = self.widget_at(x, y) else {
+        let Some((index, sx, _)) = self.widget_hit(x, y) else {
             return false;
         };
         let Some(open) = &self.surface else {
@@ -2751,14 +2758,11 @@ impl Launcher {
             return false;
         }
         // The speaker and the name are not the track: a click there mutes.
-        let Some((sx, _)) = self.surface_point(x, y) else {
-            return false;
-        };
         if sx < nav::slider_track(&open.rects[index]).0 - SLIDER_GRAB {
             return false;
         }
         self.slider_drag = Some((widget.id.clone(), None));
-        self.focus_widget(index);
+        self.point_widget(index);
         self.drag_slider(x);
         true
     }

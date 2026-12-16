@@ -18,6 +18,14 @@ The common ancestor of LeanShell `abfe37f` and [Wisp `546e34f`](https://github.c
 - **Already present:** two-pass file lookup, Everything integration and conversion of indexed URLs into actual filesystem paths. Keep LeanShell's additional profile-folder fallback.
 - **Not imported:** the web bang catalogue conflicts with local exclusion syntax; copying regional calculator parsing verbatim could silently change a decimal into a different magnitude. Neither is required for shell ownership.
 
+### Launcher and surface checks
+
+Run `cargo test --locked -p leanshell-render` without a Windows desktop. The launcher and preview both use these geometry functions.
+
+- The [row hit test](../render/src/layout.rs) compares every physical pixel against the drawn row bounds for one to ten rows, including partially populated lists, both anchors and six display scales. Of 579,150 positions, the [previous renderer](https://github.com/GlitchSlayed/LeanShell/commit/a81d456b5041718011f1d6346278e195636bfe23) misclassified 1,100 exact boundaries in bottom placement. The shared layout agrees with the drawn rectangles for all of them.
+- The [option clipping test](../render/src/surface.rs) moves focus through 100 synthetic audio outputs and back, in a 664 × 156 DIP viewport. The visible iterator yields 2,364 option rectangles across 200 steps instead of submitting all 20,000. The cursor must remain visible and clicks must resolve to the original option index.
+- [UTF-16 label tests](../render/src/text.rs) check output, uppercase expansions and buffer reuse. These are isolated software checks, not measurements of DirectWrite, GPU time or input latency. In a disposable Windows session, also try wheel scrolling, a changed output order and a click in the gap between buttons.
+
 ## Windows, panels and recovery
 
 - **ManagedShell** ([Apache-2.0](https://github.com/cairoshell/ManagedShell/blob/6c1586d8e9316f886778f6458e28373facbcf2d1/LICENSE)): [task lifecycle notifications](https://github.com/cairoshell/ManagedShell/blob/6c1586d8e9316f886778f6458e28373facbcf2d1/src/ManagedShell.WindowsTasks/TasksService.cs#L326-L478), [work-area bookkeeping](https://github.com/cairoshell/ManagedShell/blob/6c1586d8e9316f886778f6458e28373facbcf2d1/src/ManagedShell.AppBar/AppBarManager.cs#L399-L518) and [tray visibility projections](https://github.com/cairoshell/ManagedShell/blob/6c1586d8e9316f886778f6458e28373facbcf2d1/src/ManagedShell.WindowsTray/NotificationArea.cs#L207-L237) have separate responsibilities. For LeanShell, prefer one event source per responsibility and rebuild just the affected view. A registered work area must be recoverable for each monitor; do not assume one primary-screen rectangle restores a changed topology.

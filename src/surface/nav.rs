@@ -4,28 +4,10 @@ use super::{Input, Widget};
 
 pub const GAP: f32 = 8.0;
 
-/// A widget's place in DIPs, relative to the surface's top-left corner.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-impl Rect {
-    pub fn bottom(&self) -> f32 {
-        self.y + self.h
-    }
-
-    fn center_x(&self) -> f32 {
-        self.x + self.w / 2.0
-    }
-
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.bottom()
-    }
-}
+pub use leanshell_render::{
+    Rect,
+    surface::{button_rects, button_strip_left, chip_rects, scroll_to, visible_chips},
+};
 
 pub fn height(widget: &Widget, width: f32) -> f32 {
     if widget.quiet {
@@ -42,14 +24,13 @@ pub fn height(widget: &Widget, width: f32) -> f32 {
     match &widget.input {
         Input::Slider { .. } => 56.0,
         Input::Choice { options, .. } => {
-            let names: Vec<&str> = options.iter().map(|(name, _)| name.as_str()).collect();
             let rect = Rect {
                 x: 0.0,
                 y: 0.0,
                 w: width,
                 h: 0.0,
             };
-            chip_rects(&rect, &names)
+            chip_rects(&rect, options)
                 .last()
                 .map_or(76.0, |chip| chip.bottom() + 10.0)
         }
@@ -58,40 +39,39 @@ pub fn height(widget: &Widget, width: f32) -> f32 {
     }
 }
 
-const CHIP_H: f32 = 24.0;
-const CHIP_GAP: f32 = 6.0;
+/// Hit testing is relative to the current surface, not the preceding paint.
+pub fn stop_at(widget: &Widget, rect: &Rect, x: f32, y: f32) -> Option<usize> {
+    match &widget.input {
+        Input::Choice { options, .. } => chip_rects(rect, options).position(|r| r.contains(x, y)),
+        Input::Buttons { buttons } => button_rects(rect, buttons.len()).position(|r| r.contains(x, y)),
+        _ => None,
+    }
+}
 
-/// Where a choice draws its options, wrapping onto more lines as needed.
-/// Widths come from the character count, so layout needs no text measuring.
-pub fn chip_rects(rect: &Rect, names: &[&str]) -> Vec<Rect> {
-    let (left, right) = (rect.x + 48.0, rect.x + rect.w - 12.0);
-    let (mut x, mut y) = (left, rect.y + 42.0);
-    names
-        .iter()
-        .map(|name| {
-            let w = (name.chars().count() as f32 * 6.6 + 24.0).clamp(56.0, right - left);
-            if x + w > right && x > left {
-                x = left;
-                y += CHIP_H + CHIP_GAP;
-            }
-            let chip = Rect { x, y, w, h: CHIP_H };
-            x += w + CHIP_GAP;
-            chip
-        })
-        .collect()
+/// Keep the entire control in view when possible. Otherwise follow its cursor.
+pub fn focus_rect(widget: &Widget, rect: &Rect, stop: usize, view_h: f32) -> Rect {
+    if rect.h <= view_h {
+        return *rect;
+    }
+    match &widget.input {
+        Input::Choice { options, .. } => chip_rects(rect, options).nth(stop),
+        Input::Buttons { buttons } => button_rects(rect, buttons.len()).nth(stop),
+        _ => None,
+    }
+    .unwrap_or(*rect)
 }
 
 /// Wide widgets take a row; others fill two columns. A half widget alone in
 /// its row stays half width, so the columns line up.
 pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
     let half = (width - GAP) / 2.0;
-    let mut rects = Vec::with_capacity(widgets.len());
+    let mut rects: Vec<Rect> = Vec::with_capacity(widgets.len());
     let (mut y, mut column) = (0.0, 0);
     for (index, widget) in widgets.iter().enumerate() {
         let h = height(widget, if widget.wide { width } else { half });
         if widget.wide {
             if column == 1 {
-                y += GAP + height(&widgets[index - 1], half);
+                y += GAP + rects[index - 1].h;
                 column = 0;
             }
             rects.push(Rect { x: 0.0, y, w: width, h });
@@ -106,7 +86,7 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                 w: half,
                 h,
             });
-            y += h.max(height(&widgets[index - 1], half)) + GAP;
+            y += h.max(rects[index - 1].h) + GAP;
             column = 0;
         }
     }
@@ -160,17 +140,6 @@ pub fn neighbour(rects: &[Rect], from: usize, direction: Direction) -> Option<us
             distance(a).partial_cmp(&distance(b)).unwrap()
         })
         .map(|(i, _)| i)
-}
-
-/// Scrolls the least distance that shows all of `rect` in a view `view_h` tall.
-pub fn scroll_to(rect: &Rect, scroll: f32, view_h: f32) -> f32 {
-    if rect.y < scroll {
-        rect.y
-    } else if rect.bottom() > scroll + view_h {
-        rect.bottom() - view_h
-    } else {
-        scroll
-    }
 }
 
 #[cfg(test)]
@@ -232,17 +201,35 @@ mod tests {
     }
 
     #[test]
-    fn wraps_choices_onto_more_lines() {
-        let rect = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 300.0,
-            h: 0.0,
+    fn choosing_a_wrapped_output_uses_current_geometry() {
+        use crate::commands::Command;
+        let mut widget = tile("Output");
+        widget.wide = true;
+        widget.input = Input::Choice {
+            options: (0..100)
+                .map(|n| {
+                    (
+                        format!("Output {n} – Long monitor name"),
+                        Command::Output(n.to_string()),
+                    )
+                })
+                .collect(),
+            selected: 0,
         };
-        let chips = chip_rects(&rect, &["Speakers", "Headphones (Bluetooth)", "Monitor"]);
-        assert_eq!(chips[0].y, 42.0);
-        assert!(chips[1].y > chips[0].y || chips[2].y > chips[0].y);
-        assert!(chips.iter().all(|c| c.x + c.w <= 288.0));
+        let bounds = layout(std::slice::from_ref(&widget), 664.0)[0];
+        assert_eq!(focus_rect(&widget, &bounds, 0, bounds.h), bounds);
+        let mut scroll = 0.0;
+        for stop in (0..100).chain((0..100).rev()) {
+            let cursor = focus_rect(&widget, &bounds, stop, 156.0);
+            scroll = scroll_to(&cursor, scroll, 156.0);
+            assert!(cursor.y >= scroll && cursor.bottom() <= scroll + 156.0);
+            assert_eq!(
+                stop_at(&widget, &bounds, cursor.center_x(), cursor.y + 12.0),
+                Some(stop)
+            );
+            assert!(stop_at(&widget, &bounds, cursor.center_x(), cursor.bottom()).is_none());
+        }
+        assert!(stop_at(&widget, &bounds, 8.0, 8.0).is_none());
     }
 
     #[test]

@@ -126,8 +126,6 @@ pub struct Renderer {
     target: Option<Target>,
     dpi: f32,
     input_scroll: f32,
-    /// Where the last frame drew each widget's stops, for mouse clicks.
-    stops: Vec<(usize, usize, Rect)>,
 }
 
 impl Renderer {
@@ -160,7 +158,6 @@ impl Renderer {
                 target: None,
                 dpi: 96.0,
                 input_scroll: 0.0,
-                stops: Vec::new(),
             })
         }
     }
@@ -203,7 +200,6 @@ impl Renderer {
         let rt = target.rt.clone();
         let result = unsafe {
             rt.BeginDraw();
-            self.stops.clear();
             if frame.shared {
                 crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius);
             } else {
@@ -232,9 +228,7 @@ impl Renderer {
             let drawn = if frame.opacity > 0.0 {
                 draw_frame(&self.dwrite, &self.formats, target, &mut self.input_scroll, frame).and_then(|()| {
                     match &frame.surface {
-                        Some(surface) => {
-                            draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops)
-                        }
+                        Some(surface) => draw_surface(&self.formats, target, frame, surface),
                         None => Ok(()),
                     }
                 })
@@ -261,14 +255,6 @@ impl Renderer {
             return Ok(());
         }
         result
-    }
-
-    /// The widget and stop drawn at window DIP `(x, y)` in the last frame.
-    pub fn stop_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        self.stops
-            .iter()
-            .find(|(_, _, r)| r.contains(x, y))
-            .map(|&(widget, stop, _)| (widget, stop))
     }
 
     fn create_target(&self, hwnd: HWND) -> Result<Target> {
@@ -680,14 +666,7 @@ fn d2d(r: &Rect, dx: f32, dy: f32) -> D2D_RECT_F {
 }
 
 /// Draws a surface's widgets as tiles below the query box.
-unsafe fn draw_surface(
-    _dw: &IDWriteFactory,
-    fm: &Formats,
-    t: &mut Target,
-    f: &Frame,
-    s: &SurfaceFrame,
-    stops: &mut Vec<(usize, usize, Rect)>,
-) -> Result<()> {
+unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame) -> Result<()> {
     unsafe {
         let rt: &ID2D1RenderTarget = &t.rt;
         let mut painter = TextPainter { rt, wide: &mut t.wide };
@@ -964,9 +943,8 @@ unsafe fn draw_surface(
                         rect(text_x, top + 14.0, right - 12.0, top + 34.0),
                         brush,
                     );
-                    let names: Vec<&str> = options.iter().map(|(name, _)| name.as_str()).collect();
-                    for (stop, (chip, name)) in nav::chip_rects(r, &names).iter().zip(&names).enumerate() {
-                        let c = d2d(chip, ox, dy);
+                    for (stop, chip, name) in nav::visible_chips(r, options, s.scroll, view_h) {
+                        let c = d2d(&chip, ox, dy);
                         if focused && stop == s.stop {
                             brush.SetColor(&p.scrollbar);
                             rt.FillRoundedRectangle(&rounded(c, 6.0), brush);
@@ -986,21 +964,10 @@ unsafe fn draw_surface(
                             brush.SetColor(&p.text);
                             painter.draw(name, &fm.small, text, brush);
                         }
-                        stops.push((
-                            index,
-                            stop,
-                            Rect {
-                                x: c.left,
-                                y: c.top,
-                                w: chip.w,
-                                h: chip.h,
-                            },
-                        ));
                     }
                 }
                 Input::Buttons { buttons } => {
-                    let buttons_w = buttons.len() as f32 * 40.0;
-                    let text_right = right - 16.0 - buttons_w;
+                    let text_right = nav::button_strip_left(r, buttons.len()) + ox;
                     brush.SetColor(&p.text);
                     painter.draw(
                         &widget.label,
@@ -1015,15 +982,16 @@ unsafe fn draw_surface(
                         rect(text_x, top + 33.0, text_right, top + 51.0),
                         brush,
                     );
-                    let mid = top + r.h / 2.0;
-                    for (stop, (glyph, _)) in buttons.iter().enumerate() {
-                        let x = text_right + 8.0 + stop as f32 * 40.0;
-                        let button = rect(x, mid - 16.0, x + 32.0, mid + 16.0);
+                    for (stop, (bounds, (glyph, _))) in nav::button_rects(r, buttons.len()).zip(buttons).enumerate() {
+                        let button = d2d(&bounds, ox, dy);
                         if focused && stop == s.stop {
                             brush.SetColor(&p.scrollbar);
                             rt.FillEllipse(
                                 &D2D1_ELLIPSE {
-                                    point: Vector2 { X: x + 16.0, Y: mid },
+                                    point: Vector2 {
+                                        X: button.left + 16.0,
+                                        Y: button.top + 16.0,
+                                    },
                                     radiusX: 16.0,
                                     radiusY: 16.0,
                                 },
@@ -1032,16 +1000,6 @@ unsafe fn draw_surface(
                         }
                         brush.SetColor(&p.text);
                         painter.draw(glyph, &fm.glyph, button, brush);
-                        stops.push((
-                            index,
-                            stop,
-                            Rect {
-                                x,
-                                y: mid - 16.0,
-                                w: 32.0,
-                                h: 32.0,
-                            },
-                        ));
                     }
                 }
                 Input::Link { .. } => {

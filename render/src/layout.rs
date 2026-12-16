@@ -26,8 +26,17 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn center_x(&self) -> f32 {
+        self.x + self.w / 2.0
+    }
+
+    /// A shared edge belongs to the next control, never to both.
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.bottom()
     }
 }
 

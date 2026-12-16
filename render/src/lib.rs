@@ -6,6 +6,7 @@
 pub mod color;
 pub mod frame;
 pub mod layout;
+pub mod surface;
 pub mod text;
 
 pub use color::{BRAND, Color, Palette};
