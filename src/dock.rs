@@ -1039,7 +1039,7 @@ impl State {
         let windows = open_windows::list();
         let mut items: Vec<Item> = Vec::new();
         for window in windows {
-            let aumid = window_aumid(HWND(window.hwnd as _));
+            let aumid = window_aumid(HWND(window.id.hwnd as _));
             let matched = logic::match_app(&self.pinned, &window.exe, aumid.as_deref())
                 .or_else(|| self.apps.find(&window.exe, aumid.as_deref()));
             let id = matched
@@ -1085,7 +1085,7 @@ impl State {
                             || prior
                                 .windows
                                 .iter()
-                                .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))
+                                .any(|old| !item.windows.iter().any(|new| old.id == new.id))
                     })
             })
         {
@@ -2114,7 +2114,7 @@ impl State {
     fn prefetch_jump_list(&self) {
         let Some(slot) = self.windows_slot else { return };
         let Some(item) = self.item_at(slot) else { return };
-        let windows: Vec<isize> = item.windows.iter().map(|w| w.hwnd).collect();
+        let windows: Vec<isize> = item.windows.iter().map(|w| w.id.hwnd).collect();
         jump_lists::prefetch(&item.app.id, item.app.path.as_deref(), &windows);
     }
 
@@ -2136,7 +2136,7 @@ impl State {
             self.hide_windows();
             return;
         }
-        self.windows_page.open(item.windows.iter().map(|window| window.hwnd));
+        self.windows_page.open(item.windows.iter().map(|window| window.id.hwnd));
         self.windows_hover = None;
         self.layout_windows(slot);
     }
@@ -2526,13 +2526,13 @@ impl State {
             if !new_instance && let Some(window) = item.windows.first() {
                 // Clicking the app already in front minimizes it, as its
                 // taskbar button does; any other click brings it forward.
-                if item.windows.iter().any(|w| open_windows::is_foreground(w.hwnd)) {
+                if item.windows.iter().any(|w| open_windows::is_foreground(w.id.hwnd)) {
                     for window in &item.windows {
-                        if let Err(error) = open_windows::minimize(window.hwnd) {
+                        if let Err(error) = open_windows::minimize(window.id) {
                             eprintln!("Dock minimize: {error}");
                         }
                     }
-                } else if let Err(error) = open_windows::focus(window.hwnd) {
+                } else if let Err(error) = open_windows::focus(window.id) {
                     eprintln!("Dock activation: {error}");
                 }
             } else {
@@ -2583,7 +2583,7 @@ impl State {
             }
 
             // 2. Jump Lists (Recent, Frequent, Tasks)
-            let win_hwnds: Vec<isize> = windows.iter().map(|w| w.hwnd).collect();
+            let win_hwnds: Vec<isize> = windows.iter().map(|w| w.id.hwnd).collect();
             let jumps = jump_lists::read(&id, path.as_deref(), &win_hwnds);
             self.jump_items.clear();
             for section in jumps {
@@ -2639,7 +2639,7 @@ impl State {
 
             let owners: Vec<_> = windows
                 .iter()
-                .map(|w| open_windows::owner(w.hwnd, window_aumid(HWND(w.hwnd as _)).as_deref()))
+                .map(|w| open_windows::owner(w.id.hwnd, window_aumid(HWND(w.id.hwnd as _)).as_deref()))
                 .collect();
             let shell = owners.contains(&open_windows::Owner::Shell);
             let mut pids: Vec<u32> = owners
@@ -2681,7 +2681,7 @@ impl State {
                 self.save_pins();
             } else if command == 2 {
                 for window in &windows {
-                    let _ = open_windows::close(window.hwnd);
+                    let _ = open_windows::close(window.id);
                 }
             } else if command == 20 {
                 if let Some(ending) = ending
@@ -2716,7 +2716,7 @@ impl State {
             } else if (100..100 + windows.len()).contains(&(command as usize)) {
                 let w_idx = (command as usize) - 100;
                 if let Some(w) = windows.get(w_idx) {
-                    let _ = open_windows::focus(w.hwnd);
+                    let _ = open_windows::focus(w.id);
                 }
             } else if let Some(jump_idx) = (command as usize).checked_sub(jump_lists::MENU_FIRST)
                 && let Some(item) = self.jump_items.get(jump_idx)
@@ -3264,8 +3264,14 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         return LRESULT(0);
                     }
                     if let Some(row) = s.windows_page.release(hit, button) {
-                        if let Some(target) = s.windows_page.target(row) {
+                        if let Some(handle) = s.windows_page.target(row) {
+                            let target = s
+                                .windows_slot
+                                .and_then(|slot| s.item_at(slot))
+                                .and_then(|item| item.windows.iter().find(|window| window.id.hwnd == handle))
+                                .map(|window| window.id);
                             s.hide_windows();
+                            let Some(target) = target else { return LRESULT(0) };
                             let result = if msg == WM_MBUTTONUP {
                                 open_windows::close(target)
                             } else {

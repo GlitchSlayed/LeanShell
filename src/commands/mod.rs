@@ -97,8 +97,8 @@ pub enum Command {
     /// Makes the output device with this ID the default.
     Output(String),
     Media(Control),
-    FocusWindow(isize),
-    CloseWindow(isize),
+    FocusWindow(open_windows::WindowId),
+    CloseWindow(open_windows::WindowId),
     Power(Power),
     /// Toggle dynamic window tiling on the active monitor.
     WmToggleTiling,
@@ -328,8 +328,8 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                             Command::AppVolume { pid, percent } => audio::set_app_volume(*pid, *percent),
                             Command::Output(id) => audio::set_output(id),
                             Command::Media(control) => media::control(*control),
-                            Command::FocusWindow(hwnd) => open_windows::focus(*hwnd),
-                            Command::CloseWindow(hwnd) => open_windows::close(*hwnd),
+                            Command::FocusWindow(id) => open_windows::focus(*id),
+                            Command::CloseWindow(id) => open_windows::close(*id),
                             Command::Power(power) => power::run(*power),
                             Command::WmToggleTiling
                             | Command::WmTileNow
@@ -935,7 +935,7 @@ fn window_items(filter: &str, windows: &[open_windows::Window]) -> Vec<ResultIte
             let mut item = row(
                 w.title.clone(),
                 open_windows::program_name(&w.exe),
-                Action::Command(Command::FocusWindow(w.hwnd)),
+                Action::Command(Command::FocusWindow(w.id)),
             )
             .glyph(glyph::WINDOW)
             .verb("Switch");
@@ -1211,7 +1211,7 @@ mod tests {
                 playing: true,
             })),
             windows: vec![open_windows::Window {
-                hwnd: 1,
+                id: open_windows::WindowId::fixture(1),
                 title: "README.md - runner - Visual Studio Code".into(),
                 exe: r"C:\Apps\Code.exe".into(),
             }],

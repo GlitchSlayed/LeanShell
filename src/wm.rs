@@ -440,10 +440,10 @@ impl SwitcherState {
     }
 
     fn activate_selected(&mut self) {
-        let target = self.windows.get(self.selected).map(|w| w.hwnd);
+        let target = self.windows.get(self.selected).map(|w| w.id);
         self.hide();
-        if let Some(hwnd) = target {
-            let _ = open_windows::focus(hwnd);
+        if let Some(id) = target {
+            let _ = open_windows::focus(id);
         }
     }
 
@@ -451,7 +451,7 @@ impl SwitcherState {
         let Some(win) = self.windows.get(index) else {
             return;
         };
-        if open_windows::close(win.hwnd).is_err() {
+        if open_windows::close(win.id).is_err() {
             return;
         }
         self.windows.remove(index);
@@ -1741,7 +1741,7 @@ mod switcher_tests {
     fn switcher_extracts_only_the_visible_page_once() {
         let windows: Vec<_> = (0..100)
             .map(|i| open_windows::Window {
-                hwnd: i,
+                id: open_windows::WindowId::fixture(i),
                 title: String::new(),
                 exe: i.to_string(),
             })
@@ -1769,7 +1769,7 @@ mod switcher_tests {
     #[test]
     fn switcher_skips_unknown_and_cached_paths_and_remembers_misses() {
         let windows = ["", "missing", "cached", "missing"].map(|path| open_windows::Window {
-            hwnd: 0,
+            id: open_windows::WindowId::fixture(0),
             title: String::new(),
             exe: path.to_owned(),
         });

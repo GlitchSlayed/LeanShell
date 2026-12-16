@@ -14,9 +14,49 @@ use windows::{
     core::{BOOL, PWSTR},
 };
 
+/// A handle can be reused before a delayed click or worker command runs.
+/// Retain the creator IDs already available during enumeration, not an open
+/// process handle. This rejects cross-owner reuse; it cannot distinguish a
+/// replacement on the same thread, or make a subsequent Win32 call atomic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowId {
+    pub hwnd: isize,
+    pid: u32,
+    tid: u32,
+}
+
+impl WindowId {
+    fn capture(hwnd: HWND) -> Option<Self> {
+        let mut pid = 0;
+        // SAFETY: The output is a local u32. A stale window returns a zero thread ID.
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (tid != 0 && pid != 0).then_some(Self {
+            hwnd: hwnd.0 as isize,
+            pid,
+            tid,
+        })
+    }
+
+    fn current(self) -> Option<HWND> {
+        let hwnd = HWND(self.hwnd as _);
+        (Self::capture(hwnd) == Some(self)).then_some(hwnd)
+    }
+
+    fn checked(self) -> Result<HWND, String> {
+        self.current()
+            .ok_or_else(|| "The original window was closed or replaced.".into())
+    }
+
+    #[cfg(test)]
+    pub fn fixture(hwnd: isize) -> Self {
+        // Never valid against a real window, even if a test handle coincides.
+        Self { hwnd, pid: 0, tid: 0 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
-    pub hwnd: isize,
+    pub id: WindowId,
     pub title: String,
     /// The program's path, for its icon. Empty if Windows does not tell.
     pub exe: String,
@@ -54,20 +94,23 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if cloaked != 0 {
             return true.into();
         }
+        // Snapshot the owner before the title. A later replacement must
+        // not inherit the old title and become a valid command target.
+        let Some(id) = WindowId::capture(hwnd) else {
+            return true.into();
+        };
+        if id.pid == std::process::id() {
+            return true.into();
+        }
         let mut title = [0u16; 512];
         let len = GetWindowTextW(hwnd, &mut title);
         if len <= 0 {
             return true.into();
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
-            return true.into();
-        }
         windows.push(Window {
-            hwnd: hwnd.0 as isize,
+            id,
             title: String::from_utf16_lossy(&title[..len as usize]),
-            exe: process_path(pid),
+            exe: process_path(id.pid),
         });
         true.into()
     }
@@ -92,15 +135,12 @@ pub fn process_path(pid: u32) -> String {
 
 /// Brings the window to the front, restoring it if minimized. Works while the
 /// launcher is the foreground window.
-pub fn focus(hwnd: isize) -> Result<(), String> {
+pub fn focus(id: WindowId) -> Result<(), String> {
+    let target = id.checked()?;
     cancel_focus();
-    let target = HWND(hwnd as _);
+    // SAFETY: The window owner matched the enumerated snapshot. All
+    // operations are best-effort if it disappears during dispatch.
     unsafe {
-        if !IsWindow(Some(target)).as_bool() {
-            return Err("The window was closed.".into());
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(target, Some(&mut pid));
         if IsIconic(target).as_bool() {
             ShowWindowAsync(target, SW_RESTORE).ok().map_err(|e| e.message())?;
         }
@@ -116,8 +156,7 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
         }
         PENDING_FOCUS.with(|pending| {
             *pending.borrow_mut() = Some(FocusRequest {
-                hwnd,
-                pid,
+                id,
                 timer,
                 started: std::time::Instant::now(),
                 generation: FOCUS_GENERATION.with(|g| g.get()),
@@ -128,8 +167,7 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
 }
 
 struct FocusRequest {
-    hwnd: isize,
-    pid: u32,
+    id: WindowId,
     timer: usize,
     started: std::time::Instant,
     generation: u64,
@@ -167,13 +205,9 @@ unsafe extern "system" fn focus_tick(_: HWND, _: u32, timer: usize, _: u32) {
         }
     });
     let Some(request) = request else { return };
-    let target = HWND(request.hwnd as _);
-    let mut pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(target, Some(&mut pid));
-    }
-    let done = pid != request.pid
-        || !unsafe { IsWindow(Some(target)) }.as_bool()
+    let target = HWND(request.id.hwnd as _);
+    // SAFETY: GetForegroundWindow only reads the active desktop window.
+    let done = request.id.current().is_none()
         || unsafe { GetForegroundWindow() } == target
         || request.started.elapsed() >= std::time::Duration::from_millis(600)
         // The user moved on, maybe to another window: don't take it back.
@@ -198,13 +232,11 @@ pub fn is_foreground(hwnd: isize) -> bool {
 }
 
 /// Hides the window the way its minimize button does.
-pub fn minimize(hwnd: isize) -> Result<(), String> {
+pub fn minimize(id: WindowId) -> Result<(), String> {
+    let hwnd = id.checked()?;
+    cancel_focus();
+    // SAFETY: The creator still matches. ShowWindowAsync reports stale windows.
     unsafe {
-        let hwnd = HWND(hwnd as _);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return Err("The window was closed.".into());
-        }
-        cancel_focus();
         ShowWindowAsync(hwnd, SW_MINIMIZE).ok().map_err(|e| e.message())?;
         Ok(())
     }
@@ -237,8 +269,13 @@ fn dismiss_shell_flyout(foreground: HWND) -> bool {
 }
 
 /// Asks the window to close, as its close button does.
-pub fn close(hwnd: isize) -> Result<(), String> {
-    unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|error| error.message()) }
+pub fn close(id: WindowId) -> Result<(), String> {
+    post_close(id.checked()?)
+}
+
+fn post_close(hwnd: HWND) -> Result<(), String> {
+    // SAFETY: Each caller has revalidated its snapshot. No pointers are posted.
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|error| error.message()) }
 }
 
 /// Toggles "Show Desktop" (`Win+D`) asynchronously without requiring `explorer.exe`.
@@ -247,13 +284,13 @@ pub fn close(hwnd: isize) -> Result<(), String> {
 /// second toggle restores them in z-order.
 pub fn toggle_show_desktop() {
     thread_local! {
-        static DESKTOP_MINIMIZED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DESKTOP_MINIMIZED: std::cell::RefCell<Vec<WindowId>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    let current: Vec<isize> = list()
+    let current: Vec<WindowId> = list()
         .into_iter()
         .filter_map(|w| {
-            let hwnd = HWND(w.hwnd as _);
+            let hwnd = HWND(w.id.hwnd as _);
             // SAFETY: Querying iconic state and class name on an enumerated top-level HWND.
             unsafe {
                 if IsIconic(hwnd).as_bool() {
@@ -267,22 +304,24 @@ pub fn toggle_show_desktop() {
                     return None;
                 }
             }
-            Some(w.hwnd)
+            Some(w.id)
         })
         .collect();
 
     if !current.is_empty() {
-        for &hwnd in &current {
-            // SAFETY: Requesting asynchronous minimize so hung apps never stall the shell thread.
-            unsafe {
-                let _ = ShowWindowAsync(HWND(hwnd as _), SW_MINIMIZE);
+        for id in &current {
+            if let Some(hwnd) = id.current() {
+                // SAFETY: The snapshot still matches; asynchronous minimize cannot block on a hung app.
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                }
             }
         }
         DESKTOP_MINIMIZED.with(|saved| *saved.borrow_mut() = current);
     } else {
         let saved = DESKTOP_MINIMIZED.with(|saved| std::mem::take(&mut *saved.borrow_mut()));
-        for hwnd in saved.into_iter().rev() {
-            let target = HWND(hwnd as _);
+        for id in saved.into_iter().rev() {
+            let Some(target) = id.current() else { continue };
             // SAFETY: Validating handle before restoring minimized windows in reverse z-order.
             unsafe {
                 if IsWindow(Some(target)).as_bool() && IsIconic(target).as_bool() {
@@ -576,7 +615,7 @@ impl Target {
                     };
                     ShowWindowAsync(hwnd, show).ok().map_err(|e| e.message())
                 }
-                Control::Close => close(self.hwnd),
+                Control::Close => post_close(hwnd),
                 Control::Topmost(on) => SetWindowPos(
                     hwnd,
                     Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
@@ -671,6 +710,14 @@ mod target_tests {
                 None,
             )
             .unwrap();
+            let id = WindowId::capture(hwnd).unwrap();
+            assert_eq!(id.checked().unwrap(), hwnd);
+            for invalid in [WindowId { pid: 0, ..id }, WindowId { tid: 0, ..id }] {
+                assert!(invalid.checked().is_err());
+                assert!(close(invalid).is_err());
+                assert!(minimize(invalid).is_err());
+                assert!(focus(invalid).is_err());
+            }
             let target = Target {
                 hwnd: hwnd.0 as isize,
                 pid: std::process::id(),
@@ -705,6 +752,7 @@ mod target_tests {
             }
             assert!(!IsWindow(Some(hwnd)).as_bool());
             assert!(!target.valid());
+            assert!(id.current().is_none());
         }
     }
 

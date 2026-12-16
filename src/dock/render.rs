@@ -799,7 +799,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let pos = frame.layout.left(index, frame.layout_scale);
             let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
-            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
+            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.id.hwnd == foreground));
             if active {
                 tile(
                     target,

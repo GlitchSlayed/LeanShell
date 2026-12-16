@@ -67,7 +67,11 @@ mod tests {
     #[test]
     fn missing_runtime_keeps_native_controls_and_only_available_device_actions() {
         for p in [Providers::WinRt, Providers::ComOnly, Providers::Win32Only] {
-            assert!(p.accepts(&Command::FocusWindow(1)));
+            assert!(
+                p.accepts(&Command::FocusWindow(crate::commands::open_windows::WindowId::fixture(
+                    1
+                )))
+            );
             assert_eq!(p.supports(Drill::WifiNetworks), p == Providers::WinRt);
             assert_eq!(p.supports(Drill::BluetoothDevices), p == Providers::WinRt);
             assert_eq!(p.supports(Drill::AudioOutputs), p != Providers::Win32Only);

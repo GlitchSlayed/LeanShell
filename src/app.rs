@@ -1830,8 +1830,8 @@ impl Launcher {
                 return;
             },
             // These need the launcher's foreground rights, so they run here.
-            Command::FocusWindow(hwnd) => {
-                match commands::open_windows::focus(hwnd) {
+            Command::FocusWindow(id) => {
+                match commands::open_windows::focus(id) {
                     Ok(()) => self.hide_after_launch(),
                     Err(error) => tray::notify(self.hwnd, crate::channel::NAME, &error, true),
                 }
@@ -1962,7 +1962,7 @@ impl Launcher {
                     audio.muted = *muted;
                 }
             }
-            Command::CloseWindow(hwnd) => self.command_state.windows.retain(|w| w.hwnd != *hwnd),
+            Command::CloseWindow(id) => self.command_state.windows.retain(|w| w.id != *id),
             _ => {}
         }
         // Reload an open list, since the command may change it.

@@ -15,7 +15,7 @@ impl State {
     fn sync_window_labels(&mut self, slot: usize) -> Option<bool> {
         let item = self.items.get(slot.checked_sub(1)? + self.scroll)?;
         self.windows_page.refresh(|target| {
-            let window = item.windows.iter().find(|window| window.hwnd == target)?;
+            let window = item.windows.iter().find(|window| window.id.hwnd == target)?;
             Some(match window.title.trim() {
                 "" => item.app.name.as_str(),
                 title => title,

@@ -147,9 +147,9 @@ impl ResultItem {
                 };
                 actions.push(item("Run as administrator", admin).glyph("\u{E7EF}").verb("Run"));
             }
-            Action::Command(Command::FocusWindow(hwnd)) => {
+            Action::Command(Command::FocusWindow(id)) => {
                 actions.push(item("Switch to", self.action.clone()).glyph("\u{E8A7}").verb("Switch"));
-                let close = Action::Command(Command::CloseWindow(*hwnd));
+                let close = Action::Command(Command::CloseWindow(*id));
                 actions.push(
                     item("Close window", close)
                         .glyph(crate::commands::glyph::CLOSE)
@@ -375,8 +375,18 @@ mod tests {
                 },
             ),
             (Kind::Command, Action::Surface(0)),
-            (Kind::Command, Action::Command(Command::FocusWindow(1))),
-            (Kind::Command, Action::Command(Command::CloseWindow(1))),
+            (
+                Kind::Command,
+                Action::Command(Command::FocusWindow(crate::commands::open_windows::WindowId::fixture(
+                    1,
+                ))),
+            ),
+            (
+                Kind::Command,
+                Action::Command(Command::CloseWindow(crate::commands::open_windows::WindowId::fixture(
+                    1,
+                ))),
+            ),
             (Kind::File, Action::Open("note.txt".into())),
             (Kind::Folder, Action::Open("Documents".into())),
             (Kind::Url, Action::Open("https://example.com".into())),
