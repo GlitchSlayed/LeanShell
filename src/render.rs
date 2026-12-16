@@ -22,7 +22,9 @@ use crate::theme::Palette;
 
 use layout::{HINT_W, ICON, ICON_X, INPUT_H, INPUT_TEXT_X, PAD, ROW_H, TEXT_X, WIDTH, input_top, row_top};
 pub use leanshell_render::layout::{self, surface_origin, surface_width};
-use leanshell_render::text::{LayoutSlot, align_rows, compose, encode_label, initial, write_hint};
+use leanshell_render::text::{
+    LayoutSlot, align_rows, compose, encode_label, file_tag, file_tag_size, initial, write_hint,
+};
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
@@ -83,6 +85,7 @@ struct Target {
     chip_layout: LayoutSlot<IDWriteTextLayout>,
     first_title: usize,
     titles: Vec<LayoutSlot<IDWriteTextLayout>>,
+    file_tags: Vec<LayoutSlot<Option<IDWriteTextLayout>>>,
     // Per-target scratch. Most frames fit without growing either buffer.
     wide: Vec<u16>,
     label: String,
@@ -267,6 +270,7 @@ impl Renderer {
                 chip_layout: LayoutSlot::default(),
                 first_title: 0,
                 titles: Vec::new(),
+                file_tags: Vec::new(),
                 wide: Vec::with_capacity(512),
                 label: String::with_capacity(128),
                 rt,
@@ -297,7 +301,7 @@ unsafe fn text_format(
     }
 }
 
-/// The font families Wisp draws with. Windows 10 lacks the Windows 11 fonts,
+/// The font families LeanShell draws with. Windows 10 lacks the Windows 11 fonts,
 /// and without an icon font every glyph draws as a box, so each falls back to
 /// its Windows 10 counterpart.
 #[derive(Clone, Copy)]
@@ -357,6 +361,51 @@ impl TextPainter<'_> {
     fn draw(&mut self, text: &str, format: &IDWriteTextFormat, area: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         encode_label(self.wide, text);
         self.paint(format, area, brush);
+    }
+
+    fn draw_file_tag(
+        &mut self,
+        dw: &IDWriteFactory,
+        format: &IDWriteTextFormat,
+        slot: &mut LayoutSlot<Option<IDWriteTextLayout>>,
+        tag: &str,
+        area: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) -> bool {
+        const AVAILABLE: f32 = ICON - 4.0;
+        // SAFETY: shapes one complete, short ASCII label. Its range covers
+        // exactly the provided UTF-16 slice. All objects belong to this target.
+        unsafe {
+            let Ok(Some(layout)) = slot.shape(tag, (ICON, ICON), &[], self.wide, |units| -> Result<_> {
+                let layout = dw.CreateTextLayout(units, format, ICON, ICON)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics)?;
+                let Some(size) = file_tag_size(format.GetFontSize(), metrics.width, AVAILABLE) else {
+                    return Ok(None);
+                };
+                layout.SetFontSize(
+                    size,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: units.len() as u32,
+                    },
+                )?;
+                layout.GetMetrics(&mut metrics)?;
+                Ok((metrics.width <= AVAILABLE && metrics.height <= ICON).then_some(layout))
+            }) else {
+                return false;
+            };
+            self.rt.DrawTextLayout(
+                Vector2 {
+                    X: area.left,
+                    Y: area.top,
+                },
+                layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+        true
     }
 
     fn paint(&self, format: &IDWriteTextFormat, area: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
@@ -495,6 +544,9 @@ unsafe fn draw_frame(
             f.rows.min(f.results.len().saturating_sub(f.scroll))
         };
         align_rows(&mut t.titles, t.first_title, f.scroll, visible);
+        if !t.file_tags.is_empty() {
+            align_rows(&mut t.file_tags, t.first_title, f.scroll, visible);
+        }
         t.first_title = f.scroll;
 
         let divider = if f.bottom { input_y - 1.0 } else { INPUT_H };
@@ -541,9 +593,22 @@ unsafe fn draw_frame(
                             brush.SetColor(&p.subtext);
                             painter.draw(letter, &fm.letter, icon_rect, brush);
                         }
+                        Kind::File if item.glyph.is_none() => {
+                            // Real paths override display titles. Preview rows
+                            // have no path and carry only the synthetic name.
+                            let drawn = file_tag(&mut t.label, item.path().unwrap_or(&item.title)).is_some_and(|tag| {
+                                if t.file_tags.is_empty() {
+                                    t.file_tags.resize_with(visible, LayoutSlot::default);
+                                }
+                                brush.SetColor(&p.text);
+                                painter.draw_file_tag(dw, &fm.letter, &mut t.file_tags[row], tag, icon_rect, brush)
+                            });
+                            if !drawn {
+                                painter.draw("\u{E8A5}", &fm.glyph, icon_rect, accent);
+                            }
+                        }
                         kind => {
                             let glyph = item.glyph.unwrap_or(match kind {
-                                Kind::File => "\u{E8A5}",
                                 Kind::Folder => "\u{E8B7}",
                                 Kind::Calc => "\u{E8EF}",
                                 Kind::Url => "\u{E71B}",

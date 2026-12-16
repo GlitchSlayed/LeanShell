@@ -35,6 +35,30 @@ pub fn initial<'a>(buffer: &'a mut String, title: &str) -> &'a str {
     buffer
 }
 
+/// Only an entire, unambiguous short extension may replace the page glyph.
+/// The caller supplies a path, not a potentially simplified display name.
+pub fn file_tag<'a>(buffer: &'a mut String, path: &str) -> Option<&'a str> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() || !(1..=4).contains(&ext.len()) || !ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    buffer.clear();
+    buffer.push_str(ext);
+    buffer.make_ascii_uppercase();
+    Some(buffer)
+}
+
+/// Prefer a uniform 12 DIP label. If it cannot fit at 9 DIPs, show the
+/// ordinary file glyph instead of tiny type or a misleading abbreviation.
+pub fn file_tag_size(font: f32, width: f32, available: f32) -> Option<f32> {
+    if ![font, width, available].iter().all(|n| n.is_finite() && *n > 0.0) {
+        return None;
+    }
+    let size = (font * available / width).min(12.0);
+    (size >= 9.0).then_some(size)
+}
+
 /// Write only the shortcuts that apply to this row in the current view.
 pub fn write_hint(buffer: &mut Vec<u16>, verb: &str, more: bool) {
     buffer.clear();
@@ -116,6 +140,53 @@ pub fn align_rows<T: Default>(rows: &mut Vec<T>, previous: usize, first: usize, 
 #[cfg(test)]
 mod tests {
     use super::{LayoutSlot, align_rows, compose, encode_label, initial, write_hint};
+    #[test]
+    fn file_tags_use_only_the_last_whole_extension_and_reuse_storage() {
+        let mut label = String::with_capacity(8);
+        let ptr = label.as_ptr();
+        for (name, tag) in [
+            (r"C:\notes.md\June β.pDf", "PDF"),
+            ("folder/file.txt.exe", "EXE"),
+            ("archive.tar.gz", "GZ"),
+            ("video.mp4", "MP4"),
+            ("設計.DOCX", "DOCX"),
+        ] {
+            assert_eq!(super::file_tag(&mut label, name), Some(tag));
+            assert_eq!(label.as_ptr(), ptr);
+        }
+        for name in [
+            ".txt",
+            "name",
+            "archive.",
+            "log.jsonl",
+            "pkg.7-z",
+            "data.файл",
+            "x.p\ndf",
+            "a.b/none",
+            r"foo.tmp\bar",
+            "name.txt:other",
+        ] {
+            assert_eq!(super::file_tag(&mut label, name), None);
+        }
+    }
+
+    #[test]
+    fn wide_file_labels_fit_or_revert_to_a_glyph() {
+        assert_eq!(super::file_tag_size(15.0, 18.0, 28.0), Some(12.0));
+        assert_eq!(super::file_tag_size(15.0, 42.0, 28.0), Some(10.0));
+        assert_eq!(super::file_tag_size(15.0, 48.0, 28.0), None);
+        for width in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(super::file_tag_size(15.0, width, 28.0), None);
+        }
+        for w in 1..=1200 {
+            let width = w as f32 / 10.0;
+            if let Some(size) = super::file_tag_size(15.0, width, 28.0) {
+                assert!((9.0..=12.0).contains(&size));
+                assert!(width * size / 15.0 <= 28.001);
+            }
+        }
+    }
+
     #[test]
     fn hard_breaks_stay_on_one_row_without_shifting_unicode_ranges() {
         let title = "🍉\r\nデータ\tA\u{b}B\u{c}C\u{85}D\u{2028}E\u{2029}א";
