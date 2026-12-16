@@ -17,14 +17,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_F1,
-    VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_TAB,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use crate::config::{Config, Store};
+
+#[path = "find.rs"]
+mod find;
 
 const WINDOW_CLASS: PCWSTR = if crate::channel::NIGHTLY {
     w!("LeanShell.Nightly.Settings")
@@ -166,6 +169,9 @@ impl ActiveInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitAction {
     SelectPage(Page),
+    Find,
+    FindResult(usize),
+    FindMove(isize),
     ToggleAutostart,
     RegisterExclusiveShell,
     UnregisterExclusiveShell,
@@ -205,6 +211,29 @@ enum HitAction {
 }
 
 impl HitAction {
+    /// Keys are navigation anchors, not commands. Shell ownership and
+    /// other sensitive actions can be revealed but never activated by Find.
+    fn setting_key(self) -> Option<&'static str> {
+        Some(match self {
+            Self::ToggleBool { key } | Self::SetChoice { key, .. } | Self::StepInt { key, .. } => key,
+            Self::ActivateText { field } => match field {
+                TextField::DockColor => "dock_color",
+                TextField::WmBorderColor => "wm_border_color",
+                TextField::SearchUrl => "search_url",
+                TextField::ExcludeFolder => "file_search_exclude",
+            },
+            Self::StartHotkeyCapture => "hotkey",
+            Self::ToggleAutostart => "autostart",
+            Self::RegisterExclusiveShell | Self::UnregisterExclusiveShell => "shell_registration",
+            Self::UnpinAll => "pins",
+            Self::OpenConfig => "config",
+            Self::OpenGithub => "repository",
+            Self::OpenBugReport => "issues",
+            Self::CheckUpdates | Self::InstallUpdate | Self::RestartAfterUpdate => "updates",
+            _ => return None,
+        })
+    }
+
     // Only ordinary controls participate. Never add a keyboard shortcut to
     // shell registration, hotkey capture, startup, bulk removal or install.
     fn tab_stop(self) -> bool {
@@ -664,6 +693,8 @@ struct SettingsApp {
     shortcut_conflict: bool,
     pinned_count: usize,
     page: Page,
+    finder: Option<find::Finder>,
+    pending_jump: Option<usize>,
     onboarding: bool,
     onboarding_step: usize,
     viewport: Viewport,
@@ -714,6 +745,8 @@ impl SettingsApp {
             shortcut_conflict,
             pinned_count,
             page: initial_page,
+            finder: None,
+            pending_jump: None,
             onboarding: welcome,
             onboarding_step: 0,
             viewport: Viewport::default(),
@@ -794,10 +827,84 @@ impl SettingsApp {
     }
 
     fn select_page(&mut self, page: Page) {
+        self.finder = None;
+        self.pending_jump = None;
         self.page = page;
         self.focus = ControlFocus::default();
         self.viewport = Viewport::default();
         self.status_message.clear();
+    }
+
+    fn begin_find(&mut self) {
+        if self.onboarding {
+            return;
+        }
+        if !matches!(self.active_input, ActiveInput::None) {
+            // Finding a setting must not commit or overwrite an in-progress edit.
+            if matches!(self.active_input, ActiveInput::Text { .. }) {
+                self.status_message = "Apply or cancel your edit before searching.".into();
+                self.invalidate_layout();
+            }
+            return;
+        }
+        if let Some(finder) = self.finder.as_mut() {
+            finder.editor.select_all();
+        } else {
+            self.finder = Some(find::Finder::new(std::mem::take(&mut self.viewport)));
+        }
+        self.pending_jump = None;
+        self.focus = ControlFocus::default();
+        self.invalidate_layout();
+    }
+
+    fn find_result(&mut self, index: usize) {
+        if !self.finder.as_ref().is_some_and(|f| f.results().contains(&index)) {
+            return;
+        }
+        self.select_page(find::ENTRIES[index].page);
+        self.pending_jump = Some(index);
+        self.invalidate_layout();
+    }
+
+    fn find_move(&mut self, steps: isize) {
+        if let Some(finder) = self.finder.as_mut() {
+            finder.step(steps);
+            self.invalidate_layout();
+        }
+    }
+
+    fn find_key(&mut self, vk: u16, ctrl: bool, shift: bool) {
+        let Some(finder) = self.finder.as_mut() else {
+            return;
+        };
+        match vk {
+            key if key == VK_ESCAPE.0 => {
+                self.viewport = finder.previous;
+                self.finder = None;
+            }
+            key if key == VK_RETURN.0 => {
+                if let Some(index) = finder.selected() {
+                    self.find_result(index);
+                }
+                return;
+            }
+            key if key == VK_DOWN.0 || (key == VK_TAB.0 && !shift) => finder.step(1),
+            key if key == VK_UP.0 || (key == VK_TAB.0 && shift) => finder.step(-1),
+            key if key == VK_PRIOR.0 => finder.step(-5),
+            key if key == VK_NEXT.0 => finder.step(5),
+            key if key == VK_HOME.0 => finder.editor.home(shift),
+            key if key == VK_END.0 => finder.editor.end(shift),
+            key if key == VK_LEFT.0 => finder.editor.left(ctrl, shift),
+            key if key == VK_RIGHT.0 => finder.editor.right(ctrl, shift),
+            key if key == VK_DELETE.0 => {
+                if finder.editor.delete(ctrl) {
+                    finder.refresh();
+                }
+            }
+            key if ctrl && key == u16::from(b'A') => finder.editor.select_all(),
+            _ => return,
+        }
+        self.invalidate_layout();
     }
 
     fn paint(&mut self) {
@@ -846,7 +953,7 @@ impl SettingsApp {
                         &mut labels,
                         &p,
                         size.height,
-                        self.page,
+                        self.finder.is_none().then_some(self.page),
                         &mut new_hits,
                         &hovered_action,
                     );
@@ -895,6 +1002,12 @@ impl SettingsApp {
                     );
                 }
 
+                if let Some(index) = self.pending_jump.take() {
+                    self.focus.target = new_hits
+                        .iter()
+                        .map(|(_, action)| *action)
+                        .find(|action| action.setting_key() == Some(find::ENTRIES[index].key));
+                }
                 if !relayout && let Some(r) = self.focus.rect(&new_hits) {
                     relayout = self.viewport.reveal(r.y - CONTENT_PAD, r.h);
                     if !relayout
@@ -955,6 +1068,22 @@ impl SettingsApp {
     }
 
     fn activate(&mut self, action: HitAction) {
+        if action == HitAction::Find {
+            self.begin_find();
+            return;
+        }
+        if self.finder.is_some() {
+            match action {
+                HitAction::SelectPage(page) => {
+                    self.select_page(page);
+                    self.invalidate_layout();
+                }
+                HitAction::FindResult(index) => self.find_result(index),
+                HitAction::FindMove(amount) => self.find_move(amount),
+                _ => {}
+            }
+            return;
+        }
         if matches!((&self.active_input, &action),
             (ActiveInput::Text { field, .. }, HitAction::ActivateText { field: next }) if field == next
         ) {
@@ -968,6 +1097,7 @@ impl SettingsApp {
         }
 
         match action {
+            HitAction::Find | HitAction::FindResult(_) | HitAction::FindMove(_) => return,
             HitAction::SelectPage(page) => self.select_page(page),
             HitAction::ToggleAutostart => {
                 let next = !self.autostart;
@@ -1268,6 +1398,24 @@ impl SettingsApp {
             return true;
         }
 
+        if self.finder.is_some() || vk == u16::from(b'F') {
+            // SAFETY: query this UI thread's current keyboard state.
+            let down = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+                GetKeyState(key.0.into()) < 0
+            };
+            if !down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN) {
+                let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+                if ctrl && !shift && vk == u16::from(b'F') && !self.onboarding {
+                    self.begin_find();
+                    return true;
+                }
+                if self.finder.is_some() {
+                    self.find_key(vk, ctrl, shift);
+                    return true;
+                }
+            }
+        }
+
         if vk == VK_TAB.0 || vk == VK_RETURN.0 || vk == VK_SPACE.0 || (u16::from(b'1')..=u16::from(b'6')).contains(&vk)
         {
             // SAFETY: Read modifier state for this key message on the UI thread.
@@ -1357,6 +1505,12 @@ impl SettingsApp {
     }
 
     fn handle_char(&mut self, ch_code: u16) -> bool {
+        if let Some(finder) = self.finder.as_mut() {
+            if finder.type_unit(ch_code) {
+                self.invalidate_layout();
+            }
+            return true;
+        }
         let Some(changed) = self.active_input.type_unit(ch_code) else {
             return false;
         };
@@ -1510,7 +1664,7 @@ unsafe fn draw_sidebar(
     labels: &mut Labels,
     p: &Palette,
     height: f32,
-    active: Page,
+    active: Option<Page>,
     hits: &mut Vec<(Rect, HitAction)>,
     hovered: &Option<HitAction>,
 ) {
@@ -1580,14 +1734,14 @@ unsafe fn draw_sidebar(
         );
 
         let mut y = 74.0;
-        for item in Page::ALL {
+        for item in std::iter::once(None).chain(Page::ALL.into_iter().map(Some)) {
             let r = Rect {
                 x: 12.0,
                 y,
                 w: SIDEBAR_W - 24.0,
                 h: 38.0,
             };
-            let action = HitAction::SelectPage(item);
+            let action = item.map_or(HitAction::Find, HitAction::SelectPage);
             let selected = item == active;
             let is_hover = hovered.as_ref() == Some(&action);
 
@@ -1614,7 +1768,7 @@ unsafe fn draw_sidebar(
             draw_text(
                 &mut labels.units,
                 rt,
-                item.icon(),
+                item.map_or("\u{E721}", Page::icon),
                 &fm.glyph,
                 Rect {
                     x: r.x + 10.0,
@@ -1629,7 +1783,7 @@ unsafe fn draw_sidebar(
             draw_text(
                 &mut labels.units,
                 rt,
-                item.label(),
+                item.map_or("Find     Ctrl+F", Page::label),
                 if selected { &fm.body_semi } else { &fm.body },
                 Rect {
                     x: r.x + 38.0,
@@ -1698,6 +1852,174 @@ impl<'a> Layout<'a> {
                 self.y += 26.0;
             }
             self.y += 6.0;
+        }
+    }
+
+    unsafe fn finder(&mut self, finder: &find::Finder, height: f32, hovered: Option<usize>) {
+        // SAFETY: this layout borrows the UI thread's active Direct2D paint pass.
+        unsafe {
+            self.heading(
+                "Find a setting",
+                "↑ ↓  Select       Enter  Show setting       Esc  Go back",
+            );
+            let input = Rect {
+                x: self.x,
+                y: self.y,
+                w: self.w,
+                h: 44.0,
+            };
+            self.brush.SetColor(&self.p.card);
+            self.rt.FillRoundedRectangle(&input.rounded(8.0), self.brush);
+            self.brush.SetColor(&self.p.accent);
+            self.rt.DrawRoundedRectangle(&input.rounded(8.0), self.brush, 1.5, None);
+            let query = finder.editor.text();
+            let caret = finder.editor.caret();
+            let label = if query.is_empty() {
+                self.brush.SetColor(&self.p.subtext);
+                "Try “theme”, “panel edge” or “hotkey”"
+            } else {
+                self.brush.SetColor(if finder.editor.has_selection() {
+                    &self.p.accent
+                } else {
+                    &self.p.text
+                });
+                let prefix = &query[..caret];
+                let start = prefix.char_indices().rev().nth(26).map_or(0, |(i, _)| i);
+                let ellipsis = if start == 0 { "" } else { "…" };
+                compose(
+                    self.inline,
+                    format_args!("{ellipsis}{}│{}", &prefix[start..], &query[caret..]),
+                )
+            };
+            draw_text(
+                self.units,
+                self.rt,
+                label,
+                &self.fm.body,
+                Rect {
+                    x: self.x + 14.0,
+                    w: self.w - 28.0,
+                    ..input
+                }
+                .d2d(),
+                self.brush,
+            );
+            self.y += 54.0;
+            let results = finder.results();
+            if results.is_empty() {
+                self.banner("No matching settings. Try a shorter name or a config key.", false);
+                return;
+            }
+            let limit = (((height - CONTENT_PAD - self.y - 40.0) / 54.0).floor() as usize).max(1);
+            let first = finder.cursor / limit * limit;
+            let end = (first + limit).min(results.len());
+            self.brush.SetColor(&self.p.subtext);
+            let summary = compose(
+                self.inline,
+                format_args!("{}–{end} of {} settings", first + 1, results.len()),
+            );
+            draw_text(
+                self.units,
+                self.rt,
+                summary,
+                &self.fm.small,
+                Rect {
+                    x: self.x,
+                    y: self.y,
+                    w: self.w - 150.0,
+                    h: 30.0,
+                }
+                .d2d(),
+                self.brush,
+            );
+            for (text, delta, right, available) in [
+                ("Previous", -(limit as isize), 148.0, first > 0),
+                ("Next", limit as isize, 70.0, end < results.len()),
+            ] {
+                if !available {
+                    continue;
+                }
+                let r = Rect {
+                    x: self.x + self.w - right,
+                    y: self.y,
+                    w: 70.0,
+                    h: 30.0,
+                };
+                self.brush.SetColor(if hovered == Some(self.hits.len()) {
+                    &self.p.hover
+                } else {
+                    &self.p.card
+                });
+                self.rt.FillRoundedRectangle(&r.rounded(6.0), self.brush);
+                self.brush.SetColor(&self.p.accent);
+                draw_text(self.units, self.rt, text, &self.fm.center_small, r.d2d(), self.brush);
+                self.hits.push((r, HitAction::FindMove(delta)));
+            }
+            self.y += 40.0;
+            for &index in &results[first..end] {
+                let entry = find::ENTRIES[index];
+                let selected = finder.selected() == Some(index);
+                let r = Rect {
+                    x: self.x,
+                    y: self.y,
+                    w: self.w,
+                    h: 48.0,
+                };
+                self.brush.SetColor(if selected || hovered == Some(self.hits.len()) {
+                    &self.p.hover
+                } else {
+                    &self.p.card
+                });
+                self.rt.FillRoundedRectangle(&r.rounded(7.0), self.brush);
+                if selected {
+                    self.brush.SetColor(&self.p.accent);
+                    self.rt.DrawRoundedRectangle(&r.rounded(7.0), self.brush, 1.5, None);
+                }
+                self.brush.SetColor(&self.p.text);
+                draw_text(
+                    self.units,
+                    self.rt,
+                    entry.label,
+                    &self.fm.body_semi,
+                    Rect {
+                        x: r.x + 14.0,
+                        w: r.w - 183.0,
+                        ..r
+                    }
+                    .d2d(),
+                    self.brush,
+                );
+                self.brush.SetColor(&self.p.subtext);
+                draw_text(
+                    self.units,
+                    self.rt,
+                    entry.page.label(),
+                    &self.fm.small,
+                    Rect {
+                        x: r.x + r.w - 160.0,
+                        w: 132.0,
+                        ..r
+                    }
+                    .d2d(),
+                    self.brush,
+                );
+                self.brush.SetColor(&self.p.accent);
+                draw_text(
+                    self.units,
+                    self.rt,
+                    "›",
+                    &self.fm.h2,
+                    Rect {
+                        x: r.x + r.w - 22.0,
+                        w: 20.0,
+                        ..r
+                    }
+                    .d2d(),
+                    self.brush,
+                );
+                self.hits.push((r, HitAction::FindResult(index)));
+                self.y += 54.0;
+            }
         }
     }
 
@@ -2226,7 +2548,7 @@ unsafe fn draw_page_content(
     p: &Palette,
     x: f32,
     w: f32,
-    _view_h: f32,
+    view_h: f32,
     app: &SettingsApp,
     hits: &mut Vec<(Rect, HitAction)>,
 ) -> f32 {
@@ -2246,6 +2568,10 @@ unsafe fn draw_page_content(
 
     // SAFETY: Active BeginDraw on rt; all hit rects are in window DIPs matching WM_LBUTTONDOWN.
     unsafe {
+        if let Some(finder) = &app.finder {
+            l.finder(finder, view_h, app.hovered);
+            return (l.y - start_y).max(0.0);
+        }
         l.feedback(app);
 
         match app.page {
@@ -2940,14 +3266,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as i16) as f32;
-            if app.viewport.scroll(-delta * 0.45) {
+            let delta = (wparam.0 >> 16) as i16;
+            if let Some(finder) = app.finder.as_mut() {
+                if finder.wheel(delta) {
+                    app.invalidate_layout();
+                }
+                return LRESULT(0);
+            }
+            if app.viewport.scroll(-f32::from(delta) * 0.45) {
                 app.focus = ControlFocus::default();
                 app.invalidate_layout();
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            if let Some(finder) = app.finder.as_mut() {
+                finder.editor.cancel_pending_utf16();
+            }
             if let ActiveInput::Text { editor, .. } = &mut app.active_input {
                 editor.cancel_pending_utf16();
             } else if matches!(app.active_input, ActiveInput::HotkeyCapture) {

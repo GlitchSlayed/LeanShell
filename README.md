@@ -49,6 +49,8 @@ On short panels, extra promoted tray icons move into the chevron menu and return
 
 The default dock follows the pointer's display and hides automatically. For a panel, set `display_mode = "panel"` and choose a `panel_edge`. Edit the existing keys in `%APPDATA%\leanshell\config.toml` or use **LeanShell Settings**. Nightly uses `%APPDATA%\leanshell-nightly\config.toml`. See the [default configuration](core/src/default-config.toml) for the available options.
 
+Press **Ctrl+F** in Settings to find a control across all six pages. Try `panel edge`, `dark` or `wm_gap`. Use **↑/↓** and **Enter** to reveal a control without applying it. **Esc** returns to the previous page and scroll position.
+
 In Settings, **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through pages. **Ctrl+1** through **Ctrl+6** jump to a page in sidebar order. Use **Page Up/Down** or **Home/End** to scroll outside a text field. Use **Tab** or **Shift+Tab** to focus ordinary controls and **Enter** to activate one. **Space** works on toggles and choices. While editing, **Enter** applies the text and **Esc** discards the draft. System actions such as shell registration are deliberately outside the tab order.
 
 - **File search** can use a running Everything instance or the Windows Search index. A shallow scan of common profile folders provides limited fallback coverage. This is not a full-drive index.
