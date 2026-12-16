@@ -24,6 +24,18 @@ LeanShell is a lightweight, high-performance replacement for the Windows 11 task
 
 ---
 
+## Try the launcher without installing
+
+**Build this revision first.** Older releases may ignore an unknown flag and start the exclusive shell instead. In an isolated Windows 11 VM, from this checkout:
+
+```powershell
+cargo run --locked --release --package leanshell --bin leanshell -- --preview
+```
+
+Use `--preview` **alone**. It opens a normal, movable window with the Direct2D launcher, six sample apps and local calculation. Try `vsc`, `café` or `2+2`. Click a row or use ↑/↓ to select. Enter or Tab switches themes. Esc closes.
+
+This window has no launch actions, live file or web searches, global shortcuts, clipboard access, updates or saved state. It does not install anything, register the shell, stop Explorer, hide the taskbar or change services. Combining preview with another argument exits with code 2. Without preview, normal startup is still an exclusive shell replacement. See the [VM checklist](docs/vm-testing.md#non-installing-launcher-preview).
+
 ## Core Goals
 
 1. **Total `explorer.exe` Taskbar, Start & ExperienceHost Takeover**

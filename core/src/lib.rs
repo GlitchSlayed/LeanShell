@@ -11,6 +11,7 @@ pub mod history;
 pub mod hook;
 pub mod hosts;
 pub mod model;
+pub mod preview;
 pub mod reaper;
 pub mod search;
 pub mod startup_cmd;

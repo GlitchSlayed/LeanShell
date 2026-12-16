@@ -4,6 +4,16 @@ This repository uses a dedicated local Windows 11 Quickemu virtual machine for s
 
 ---
 
+### Non-installing launcher preview
+
+This is a verification checklist, not a record of a Windows test run. Use a disposable snapshot and **only a fresh binary built from source containing the preview guard**. Do not try this flag on an older install: a build that ignores unknown flags can still start the exclusive shell.
+
+1. Start in an ordinary Explorer desktop, not an existing LeanShell session. Record Explorer's PID, desktop work area, the existing shell setting and whether LeanShell data files exist. Keep a known clipboard value.
+2. From this checkout, build and run the [preview command](../README.md#try-the-launcher-without-installing). Expect a normal resizable-by-DPI window titled **LeanShell Preview**, not a taskbar replacement. Confirm the current desktop, Start menu, taskbar and Win shortcuts remain available. Confirm no unexpected children, network activity, registry or service writes from the preview process.
+3. Try `vsc`, `wt`, `café` and `2+2`; verify the correct highlights and answer. `? personal.txt`, a URL and `> whoami` must not open, copy or execute anything. Enter and Tab only switch themes. Test arrow keys, click selection, Backspace, Delete, Home/End, Esc, the title-bar close button and Alt+F4.
+4. Move between 100% and 150% displays in both directions. Check text, pointer hit testing, row edges, minimized/restore behavior and idleness with no input. Close one preview with another open; neither should affect the other. Confirm the clipboard, Explorer PID, work area, shell setting and LeanShell data files are unchanged after exit.
+5. Test mixed arguments **only in the portable routing tests**, not by invoking potentially mutating commands. Confirm error/invalid paths return without invoking standard CLI dispatch. Run `cargo test --locked --package leanshell-core preview::tests` for the pure cases.
+
 ## 1. Environment Overview
 
 - **Host OS:** Fedora Linux 45 (Workstation Edition) x86_64
