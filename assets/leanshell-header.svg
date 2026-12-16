@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 216" role="img" aria-labelledby="title desc">
+  <title id="title">LeanShell</title>
+  <desc id="desc">Rust, Win32 and Direct2D. A schematic of a launcher, two windows and the dock.</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2=".55">
+      <stop stop-color="#0b151f"/>
+      <stop offset="1" stop-color="#102b34"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#70959c" opacity=".28"/>
+    </pattern>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="541" x2="887">
+      <stop stop-color="#54e1bf"/>
+      <stop offset="1" stop-color="#71c6ef"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="216" rx="14" fill="url(#sky)"/>
+  <path fill="url(#grid)" d="M448 8H948V208H448Z"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="53" y="113" font-size="76" font-weight="700" letter-spacing="-3.2" fill="#f3f8fb">Lean<tspan fill="#65e5c8">Shell</tspan></text>
+    <text x="57" y="154" font-size="19" font-weight="500" fill="#bfd5dd" letter-spacing="1.7">Rust  ·  Win32  ·  Direct2D</text>
+  </g>
+  <g fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="2">
+    <g stroke="#588397">
+      <rect x="507" y="35" width="206" height="115" rx="7"/>
+      <path d="M507 55H713 M522 46h10 M538 46h4"/>
+      <rect x="725" y="35" width="166" height="115" rx="7"/>
+      <path d="M725 55H891 M741 46h10 M757 46h4"/>
+    </g>
+    <g stroke="url(#edge)">
+      <rect x="567" y="64" width="254" height="93" rx="10" fill="#10212e"/>
+      <path d="M567 98H821"/>
+      <circle cx="588" cy="80" r="5"/>
+      <path d="M592 84l4 4 M609 76v10"/>
+      <rect x="581" y="108" width="13" height="13" rx="3"/>
+      <path d="M582 140l6-8 6 8Z"/>
+      <rect x="604" y="169" width="180" height="21" rx="10.5" fill="#10212e"/>
+    </g>
+    <path stroke="#88abb9" stroke-width="4" d="M609 115h101 M609 137h60"/>
+    <path stroke="#85c3dc" d="M792 115h10m-4-4 4 4-4 4"/>
+    <path stroke="#67e1c4" stroke-width="7" d="M620 180h21 M654 180h12"/>
+    <path stroke="#628c9c" stroke-width="7" d="M679 180h12 M704 180h12 M729 180h12 M754 180h12"/>
+  </g>
+</svg>

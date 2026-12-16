@@ -1,4 +1,4 @@
-# Wisp config. Changes apply the next time the launcher opens.
+# LeanShell config. Changes apply the next time the launcher opens.
 
 # Shortcut to show or hide the launcher.
 # Examples: "Alt+Space", "Ctrl+Shift+Space", "Win+Alt+R", "Ctrl+F12"
@@ -21,7 +21,7 @@ position = "bottom"
 # Show recently launched apps when the search box is empty.
 show_recent = true
 
-# Web search URL. Wisp replaces {query} with the encoded search text.
+# Web search URL. LeanShell replaces {query} with the encoded search text.
 search_url = "https://www.google.com/search?q={query}"
 
 # Search file names. Start a query with ? to search files only.
