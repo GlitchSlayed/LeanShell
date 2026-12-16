@@ -19,6 +19,8 @@ pub mod space;
 mod status;
 #[path = "dock/tray.rs"]
 mod tray;
+#[path = "dock/window_page.rs"]
+mod window_page;
 
 /// Reserved height in DIPs at the default app icon size.
 pub const DEFAULT_RESERVED_HEIGHT: f32 = logic::HEIGHT + 2.0 * logic::MARGIN;
@@ -263,8 +265,7 @@ struct State {
     windows: HWND,
     windows_renderer: render::Renderer,
     windows_slot: Option<usize>,
-    windows_rows: Vec<String>,
-    windows_targets: Vec<isize>,
+    windows_page: window_page::WindowPage,
     windows_hover: Option<usize>,
     /// The last click on a notification icon, to tell double clicks.
     tray_click: Option<(tray_host::Key, Instant)>,
@@ -375,8 +376,7 @@ impl Dock {
             windows: HWND::default(),
             windows_renderer: render::Renderer::new()?,
             windows_slot: None,
-            windows_rows: Vec::new(),
-            windows_targets: Vec::new(),
+            windows_page: window_page::WindowPage::default(),
             windows_hover: None,
             tray_click: None,
             held_flyout: None,
@@ -2163,8 +2163,7 @@ impl State {
     fn hide_windows(&mut self) {
         self.windows_slot = None;
         self.windows_hover = None;
-        self.windows_rows.clear();
-        self.windows_targets.clear();
+        self.windows_page.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
@@ -2205,7 +2204,7 @@ impl State {
             return;
         }
         let Some(slot) = self.windows_slot else { return };
-        let Some(item) = self.item_at(slot) else {
+        let Some(item) = slot.checked_sub(1).and_then(|i| self.items.get(i + self.scroll)) else {
             self.hide_windows();
             return;
         };
@@ -2213,48 +2212,36 @@ impl State {
             self.hide_windows();
             return;
         }
-        let rows: Vec<String> = item
-            .windows
-            .iter()
-            .map(|window| match window.title.trim() {
-                "" => item.app.name.clone(),
-                title => title.to_string(),
-            })
-            .collect();
-        let targets: Vec<isize> = item.windows.iter().map(|window| window.hwnd).collect();
-        if rows.is_empty() {
-            self.hide_windows();
-            return;
-        }
+        self.windows_page.open(item.windows.iter().map(|window| window.hwnd));
         self.windows_hover = None;
-        self.layout_windows(slot, rows, targets);
+        self.layout_windows(slot);
     }
 
-    /// Updates titles by handle, preserving the displayed order and click targets
-    /// even when a foreground change has reordered the app's windows.
+    fn sync_window_labels(&mut self, slot: usize) -> Option<bool> {
+        let item = self.items.get(slot.checked_sub(1)? + self.scroll)?;
+        self.windows_page.refresh(|target| {
+            let window = item.windows.iter().find(|window| window.hwnd == target)?;
+            Some(match window.title.trim() {
+                "" => item.app.name.as_str(),
+                title => title,
+            })
+        })
+    }
+
+    /// Refresh only visible labels, without replacing the original click order.
     fn refresh_window_titles(&mut self) {
-        let Some(slot) = self.windows_slot.filter(|_| !self.windows_rows.is_empty()) else {
+        let Some(slot) = self.windows_slot.filter(|_| !self.windows_page.rows.is_empty()) else {
             return;
         };
-        let Some(item) = self.item_at(slot) else { return };
-        let mut rows = self.windows_rows.clone();
-        for (row, target) in rows.iter_mut().zip(&self.windows_targets) {
-            let Some(window) = item.windows.iter().find(|window| window.hwnd == *target) else {
-                self.hide_windows();
-                return;
-            };
-            *row = match window.title.trim() {
-                "" => item.app.name.clone(),
-                title => title.to_string(),
-            };
-        }
-        if rows != self.windows_rows {
-            self.layout_windows(slot, rows, self.windows_targets.clone());
+        match self.sync_window_labels(slot) {
+            Some(true) => self.layout_windows(slot),
+            Some(false) => {}
+            None => self.hide_windows(),
         }
     }
 
-    /// Measures and places the list after its row text changes.
-    fn layout_windows(&mut self, slot: usize, mut rows: Vec<String>, mut targets: Vec<isize>) {
+    /// Measures and places the current page after a title or page change.
+    fn layout_windows(&mut self, slot: usize) {
         let scale = self.dpi as f32 / 96.0;
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -2277,16 +2264,12 @@ impl State {
             self.hide_windows();
             return;
         }
-        if rows.len() > capacity {
-            // Keep the first (most recently used) windows. The final row only
-            // reports the remainder and has no target or hover highlight.
-            let visible = capacity - 1;
-            let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
-            rows.truncate(visible);
-            targets.truncate(visible);
-            rows.push(format!("+{} more", total - visible));
+        self.windows_page.fit(capacity);
+        if self.sync_window_labels(slot).is_none() || self.windows_page.rows.is_empty() {
+            self.hide_windows();
+            return;
         }
-        let Ok((width, height)) = self.windows_renderer.measure_windows(&rows) else {
+        let Ok((width, height)) = self.windows_renderer.measure_windows(&self.windows_page.rows) else {
             self.hide_windows();
             return;
         };
@@ -2318,9 +2301,7 @@ impl State {
             ),
         };
         self.hide_tip();
-        self.windows_hover = self.windows_hover.filter(|&row| row < targets.len());
-        self.windows_rows = rows;
-        self.windows_targets = targets;
+        self.windows_hover = self.windows_hover.filter(|&row| row < self.windows_page.rows.len());
         unsafe {
             let _ = SetWindowPos(
                 self.windows,
@@ -2339,10 +2320,7 @@ impl State {
     fn windows_hit(&self, lp: LPARAM) -> Option<usize> {
         let scale = self.dpi as f32 / 96.0;
         let y = ((lp.0 >> 16) as i16) as f32 / scale;
-        let row = (y - logic::LIST_PAD.1) / logic::LIST_ROW;
-        (row >= 0.0)
-            .then_some(row as usize)
-            .filter(|&row| row < self.windows_targets.len())
+        self.windows_page.hit(y)
     }
 
     fn hide_tip(&mut self) {
@@ -3449,18 +3427,35 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
-                    if let Some(row) = s.windows_hit(lp)
-                        && let Some(&target) = s.windows_targets.get(row)
-                    {
-                        s.hide_windows();
-                        let result = if msg == WM_MBUTTONUP {
-                            open_windows::close(target)
-                        } else {
-                            open_windows::focus(target)
-                        };
-                        if let Err(error) = result {
-                            eprintln!("Dock window: {error}");
+                    if let Some(row) = s.windows_hit(lp) {
+                        if let Some(target) = s.windows_page.target(row) {
+                            s.hide_windows();
+                            let result = if msg == WM_MBUTTONUP {
+                                open_windows::close(target)
+                            } else {
+                                open_windows::focus(target)
+                            };
+                            if let Err(error) = result {
+                                eprintln!("Dock window: {error}");
+                            }
+                        } else if msg == WM_LBUTTONUP
+                            && let Some(slot) = s.windows_slot
+                            && s.windows_page.advance(row)
+                        {
+                            s.layout_windows(slot);
                         }
+                    }
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    let Ok(mut s) = cell.try_borrow_mut() else {
+                        return DefWindowProcW(hwnd, msg, wp, lp);
+                    };
+                    if let Some(slot) = s.windows_slot
+                        && s.windows_page.scroll((wp.0 >> 16) as i16)
+                    {
+                        s.windows_hover = None;
+                        s.layout_windows(slot);
                     }
                     return LRESULT(0);
                 }
@@ -3474,11 +3469,12 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         windows_renderer,
                         palette,
                         dpi,
-                        windows_rows,
+                        windows_page,
                         windows_hover,
                         ..
                     } = &mut *s;
-                    if let Err(error) = windows_renderer.draw_windows(hwnd, *dpi, palette, windows_rows, *windows_hover)
+                    if let Err(error) =
+                        windows_renderer.draw_windows(hwnd, *dpi, palette, &windows_page.rows, *windows_hover)
                     {
                         eprintln!("Dock window list: {error}");
                     }

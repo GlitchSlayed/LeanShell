@@ -43,6 +43,8 @@ With the calendar focused and its filter empty, use **← / →** for a day, **�
 
 A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.
 
+Hover an app with several open windows to choose one. If the list is too tall, click **Next** at the bottom to see more or scroll over the list. The last page links back to the first. A left click on a window focuses it; a middle click asks it to close. On short panels, extra promoted tray icons move into the chevron menu and return when there’s room.
+
 The default dock follows the pointer's display and hides automatically. For a panel, set `display_mode = "panel"` and choose a `panel_edge`. Edit the existing keys in `%APPDATA%\leanshell\config.toml` or use **LeanShell Settings**. Nightly uses `%APPDATA%\leanshell-nightly\config.toml`. See the [default configuration](core/src/default-config.toml) for the available options.
 
 In Settings, **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through pages. **Ctrl+1** through **Ctrl+6** jump to a page in sidebar order. Use **Page Up/Down** or **Home/End** to scroll outside a text field. Use **Tab** or **Shift+Tab** to focus ordinary controls and **Enter** to activate one. **Space** works on toggles and choices. While editing, **Enter** applies the text and **Esc** discards the draft. System actions such as shell registration are deliberately outside the tab order.
