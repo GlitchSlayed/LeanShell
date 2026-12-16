@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod catalogue;
 pub mod command;
 pub mod config;
+pub mod dock;
 pub mod editor;
 pub mod file_search;
 pub mod glyphs;

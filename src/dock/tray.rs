@@ -71,24 +71,7 @@ pub fn inline_count(shown: &[Shown], limit: usize) -> usize {
 /// Reflow existing pixels when the available span changes. Neither the
 /// notification host nor the user's promotion choices need to change.
 pub fn arrange(shown: &[Shown], limit: usize, inline: &mut Vec<usize>, hidden: &mut Vec<usize>) {
-    split_indices(shown.iter().map(promoted), limit, inline, hidden);
-}
-
-fn split_indices(
-    eligible: impl IntoIterator<Item = bool>,
-    limit: usize,
-    inline: &mut Vec<usize>,
-    hidden: &mut Vec<usize>,
-) {
-    inline.clear();
-    hidden.clear();
-    for (i, promoted) in eligible.into_iter().enumerate() {
-        if promoted && inline.len() < limit {
-            inline.push(i);
-        } else {
-            hidden.push(i);
-        }
-    }
+    leanshell_core::dock::tray_page::split_indices(shown.iter().map(promoted), limit, inline, hidden);
 }
 
 /// The largest size an icon is drawn at before resampling. Tray icons are
@@ -244,28 +227,5 @@ pub fn app_pixels(path: &str, size: i32) -> Option<IconPixels> {
             height: size as u32,
             bgra,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_tray_preserves_flyout_order_and_recovers_promoted_icons() {
-        let (mut inline, mut hidden) = (vec![], vec![]);
-        let eligible = [false, true, false, true, false];
-        for (limit, row, flyout) in [
-            (5, vec![1, 3], vec![0, 2, 4]),
-            (1, vec![1], vec![0, 2, 3, 4]),
-            (0, vec![], vec![0, 1, 2, 3, 4]),
-            (5, vec![1, 3], vec![0, 2, 4]),
-        ] {
-            split_indices(eligible, limit, &mut inline, &mut hidden);
-            assert_eq!(inline, row);
-            assert_eq!(hidden, flyout);
-        }
-        split_indices([], 5, &mut inline, &mut hidden);
-        assert!(inline.is_empty() && hidden.is_empty());
     }
 }
