@@ -209,27 +209,30 @@ impl<'a> FileScope<'a> {
 
 /// Stable descending selection for a small result list. Equal keys retain catalogue
 /// order. Only construct a row (paths, icon keys, UTF-16 ranges) if it enters the list.
-struct TopMatches<K, V> {
+pub(crate) struct TopMatches<K, V> {
     entries: Vec<(K, V)>,
     limit: usize,
 }
 
 impl<K: Ord, V> TopMatches<K, V> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             entries: Vec::new(),
             limit,
         }
     }
 
-    fn consider(&mut self, key: K, build: impl FnOnce() -> V) {
-        if self.limit == 0 {
+    /// The threshold only rises. A cheap optimistic score can reject a
+    /// candidate before we walk a path or build its display data.
+    pub(crate) fn would_accept(&self, key: &K) -> bool {
+        self.entries.len() < self.limit || self.entries.last().is_some_and(|(last, _)| last < key)
+    }
+
+    pub(crate) fn consider(&mut self, key: K, build: impl FnOnce() -> V) {
+        if !self.would_accept(&key) {
             return;
         }
         if self.entries.len() == self.limit {
-            if self.entries.last().is_some_and(|(last, _)| *last >= key) {
-                return;
-            }
             self.entries.pop();
         } else if self.entries.is_empty() {
             // One bounded allocation on the first hit; no scratch list for a miss.
@@ -239,7 +242,7 @@ impl<K: Ord, V> TopMatches<K, V> {
         self.entries.insert(pos, (key, build()));
     }
 
-    fn into_values(self) -> impl Iterator<Item = V> {
+    pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
         self.entries.into_iter().map(|(_, value)| value)
     }
 }
@@ -275,8 +278,13 @@ impl NameMatcher {
     /// inside a word once, as file names often hide words mid-word
     /// (`2024 report` in `Q32024_bugreporting.pdf`).
     pub fn score_words(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, Vec<(u32, u32)>)> {
+        let (score, indices) = self.score_indices(pattern, text, words)?;
+        Some((score, utf16_ranges(text, indices)))
+    }
+
+    pub(crate) fn score_indices(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, &[u32])> {
         let score = self.match_indices(pattern, text, words)?;
-        Some((score, utf16_ranges(text, &self.indices)))
+        Some((score, &self.indices))
     }
 
     /// Retain the winning indices in scratch space; the caller can skip the

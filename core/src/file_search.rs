@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::FileHit;
-use crate::search::NameMatcher;
+use crate::search::{NameMatcher, TopMatches, utf16_ranges};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 
 /// Rows fetched per index query before filtering and ranking.
@@ -93,39 +93,48 @@ pub fn rank(passes: &[Vec<Row>], request: &FileRequest, profile: &str, matcher: 
     }
     let pattern = Pattern::parse(&request.query, CaseMatching::Ignore, Normalization::Smart);
     let word_count = request.query.split_whitespace().count();
-    // The second index pass may overlap the first while the index changes.
-    // Don't allocate a deduplication table for single-pass providers.
-    let mut seen = HashSet::new();
-    let mut scored: Vec<(i64, FileHit)> = passes
-        .iter()
-        .flat_map(|rows| {
-            // Recency counts the same over Everything's 500 rows as over 100.
-            let per = rows.len().max(CANDIDATES);
-            rows.iter()
-                .enumerate()
-                .map(move |(position, row)| (position * CANDIDATES / per, row))
+    // Only a second index pass can overlap a previous pass. Keep the first
+    // valid path even if its second occurrence has different metadata.
+    let mut seen = (passes.len() > 1).then(HashSet::new);
+    let mut scored = TopMatches::new(request.limit);
+    const USER_FOLDER_BONUS: i64 = 40;
+    for rows in passes {
+        // Normalize recency across the 500-row Everything and 100-row index passes.
+        let per = rows.len().max(CANDIDATES);
+        for (position, row) in rows.iter().enumerate() {
+            if let Some(seen) = &mut seen
+                && (excluded(row, &request.exclude) || !seen.insert(row.path.as_str()))
+            {
+                continue;
+            }
+            let Some((name_score, indices)) = matcher.score_indices(&pattern, &row.name, word_count) else {
+                continue;
+            };
+            let recency = (CANDIDATES - position * CANDIDATES / per) as i64 / 4;
+            let base = i64::from(name_score) + recency;
+            if !scored.would_accept(&(base + USER_FOLDER_BONUS)) {
+                continue;
+            }
+            let (user_folder, depth) = location(&row.path, profile);
+            let score = base + if user_folder { USER_FOLDER_BONUS } else { 0 } - 4 * depth.min(10) as i64;
+            if !scored.would_accept(&score) || (seen.is_none() && excluded(row, &request.exclude)) {
+                continue;
+            }
+            // Matcher scratch is reused on the next row. Save UTF-16 highlights
+            // only on admission; leave names and paths borrowed until the end.
+            scored.consider(score, || (row, utf16_ranges(&row.name, indices)));
+        }
+    }
+    scored
+        .into_values()
+        .map(|(row, highlights)| FileHit {
+            name: row.name.clone(),
+            path: row.path.clone(),
+            is_folder: row.is_folder,
+            highlights,
+            icon_key: icon_key(row),
         })
-        .filter(|(_, row)| !excluded(row, &request.exclude))
-        .filter(|(_, row)| passes.len() == 1 || seen.insert(row.path.as_str()))
-        .filter_map(|(position, row)| {
-            let (name_score, highlights) = matcher.score_words(&pattern, &row.name, word_count)?;
-            let recency = (CANDIDATES - position.min(CANDIDATES)) as i64 / 4;
-            let (in_user_folder, depth) = location(&row.path, profile);
-            let score = name_score as i64 + recency + if in_user_folder { 40 } else { 0 } - 4 * depth.min(10) as i64;
-            Some((
-                score,
-                FileHit {
-                    name: row.name.clone(),
-                    path: row.path.clone(),
-                    is_folder: row.is_folder,
-                    highlights,
-                    icon_key: icon_key(row),
-                },
-            ))
-        })
-        .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().take(request.limit).map(|(_, hit)| hit).collect()
+        .collect()
 }
 
 const SEPARATORS: [char; 2] = ['\\', '/'];
@@ -193,6 +202,28 @@ fn icon_key(row: &Row) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_profile_hits_displace_earlier_candidates_but_equal_scores_do_not() {
+        let mut rows: Vec<_> = (0..500)
+            .map(|index| Row {
+                name: "same.txt".into(),
+                path: format!(r"D:\archive\{index}\same.txt"),
+                is_folder: false,
+            })
+            .collect();
+        for i in [498, 499] {
+            rows[i].path = format!(r"C:\Users\me\Desktop\{i}\same.txt");
+        }
+        let request = FileRequest {
+            query: "same".into(),
+            limit: 1,
+            everything: true,
+            exclude: Arc::default(),
+        };
+        let hits = rank(&[rows], &request, r"c:\users\me", &mut NameMatcher::new());
+        assert_eq!(hits[0].path, r"C:\Users\me\Desktop\498\same.txt");
+    }
 
     #[test]
     fn ranks_word_starts_above_matches_inside_names() {

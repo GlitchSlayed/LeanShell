@@ -23,3 +23,16 @@ Base: `abfe37f`. Candidate: the bounded selector in `core/src/search.rs`, reache
 4. The fingerprint covers ordered result counts, kinds, titles, icon identities and highlight ranges. All eight matched the base in every pair. Compare within the same Rust version; the hash is not a stable serialization format or a correctness proof. Run the portable regression suite as well.
 
 See [reference notes](../docs/shell-references.md) for the distinction between precomputation, candidate work and rendered latency.
+
+## File candidate ranking
+
+Measured separately on 2026-12-16, x86-64 Linux, pinned Rust 1.99.1. The [portable baseline](https://github.com/GlitchSlayed/LeanShell/commit/607053d320f6e48d3e671ff698f6b08c222fe2ec) already contains the cross-platform path and exclusion fixes. This comparison changes only candidate selection and when paths, highlights and icon keys are built. It does not time disk access, Windows Search, Everything, icon loading or paint.
+
+| Rows | Result limit | Before (µs) | Bounded (µs) | p95 before → bounded (µs) | Output fingerprint |
+|---:|---:|---:|---:|---:|---|
+| 100 | 5 | 49.75 | 9.02 | 66.25 → 14.05 | `92f5183d93788bd5` |
+| 100 | 30 | 49.31 | 22.28 | 67.59 → 36.06 | `b5a2a2bc176c63ad` |
+| 500 | 5 | 257.35 | 31.84 | 400.84 → 43.68 | `92f5183d93788bd5` |
+| 500 | 30 | 251.04 | 57.02 | 297.56 → 70.15 | `1fae3619e646334c` |
+
+Build each revision with `cargo build --locked --release -p leanshell-core --example file_search_bench`. Run the two binaries in the same six alternating pairs as above. Each group has five warmups and 51 timed batches of eight queries, using one synthetic provider pass and the default exclusion list. The p95 column is the median of the six runs' nearest-rank p95 **batch means**. Each per-query time is a batch mean; the median columns aggregate the six run medians. Fingerprints include complete ordered names, paths, file/folder flags, icon keys and UTF-16 highlight ranges. All four matched in every pair. Multiple passes, partial rows and profile boundaries are covered separately by `cargo test --locked -p leanshell-core file_search::tests`.
