@@ -871,7 +871,8 @@ unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame
                 .and_then(|key| f.icons.get(key).and_then(|px| bitmap(&mut t.bitmaps, rt, key, px)));
             let active = match &widget.input {
                 Input::Toggle { on, .. } => *on,
-                Input::Slider { muted, .. } => !muted,
+                Input::Slider { muted, .. }
+                | Input::SampleSlider(leanshell_core::preview::SampleLevel { muted, .. }) => !muted,
                 _ => true,
             };
             if let Some(icon) = icon {
@@ -956,7 +957,8 @@ unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame
                         brush,
                     );
                 }
-                Input::Slider { value, muted, .. } => {
+                Input::Slider { value, muted, .. }
+                | Input::SampleSlider(leanshell_core::preview::SampleLevel { value, muted }) => {
                     let label = if *muted {
                         compose(&mut t.label, format_args!("{} · Muted", widget.label))
                     } else if widget.detail.is_empty() {

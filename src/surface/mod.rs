@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use leanshell_core::calendar::{Cursor, Date, View};
 use leanshell_core::command::matching::TextFilter;
 use leanshell_core::command::refresh::Sources;
+use leanshell_core::preview::{LevelChange, SampleLevel};
 use serde::Deserialize;
 
 use crate::commands::{Command, State, glyph, media, time};
@@ -114,6 +115,8 @@ pub enum Input {
         muted: bool,
         target: Target,
     },
+    /// Drawn as a slider but structurally cannot address a real device.
+    SampleSlider(SampleLevel),
     /// One of several options; `selected` is the current one.
     Choice {
         options: Vec<(String, Command)>,
@@ -174,10 +177,28 @@ impl Widget {
         )
     }
 
+    pub(crate) fn sample_slider(label: &str, level: SampleLevel) -> Self {
+        let glyph = if level.muted { glyph::MUTED } else { glyph::VOLUME };
+        Self::new(label, "", glyph, Input::SampleSlider(level))
+    }
+
+    pub(crate) fn edit_sample(&mut self, change: LevelChange) -> bool {
+        let Input::SampleSlider(level) = &mut self.input else {
+            return false;
+        };
+        let changed = level.change(change);
+        self.glyph = if level.muted { glyph::MUTED } else { glyph::VOLUME };
+        changed
+    }
+
     fn new(label: impl Into<String>, detail: impl Into<String>, glyph: &'static str, input: Input) -> Self {
         let wide = matches!(
             input,
-            Input::Calendar { .. } | Input::Slider { .. } | Input::Choice { .. } | Input::Buttons { .. }
+            Input::Calendar { .. }
+                | Input::Slider { .. }
+                | Input::SampleSlider(_)
+                | Input::Choice { .. }
+                | Input::Buttons { .. }
         );
         Widget {
             id: String::new(),
@@ -228,7 +249,7 @@ impl Widget {
     /// The command or action Enter runs, with the cursor at `stop`.
     pub fn activate(&self, stop: usize) -> Option<Action> {
         match &self.input {
-            Input::Info { .. } | Input::Calendar { .. } => None,
+            Input::Info { .. } | Input::Calendar { .. } | Input::SampleSlider(_) => None,
             Input::Toggle { command, .. } => Some(Action::Command(command.clone())),
             Input::Slider { muted, target, .. } => match target {
                 Target::Master => Some(Action::Command(Command::Mute(!muted))),

@@ -18,14 +18,17 @@ pub fn height(widget: &Widget, width: f32) -> f32 {
             64.0
         } else if widget.editor.is_some() {
             88.0
-        } else if matches!(widget.input, Input::Slider { .. } | Input::Buttons { .. }) {
+        } else if matches!(
+            widget.input,
+            Input::Slider { .. } | Input::SampleSlider(_) | Input::Buttons { .. }
+        ) {
             64.0
         } else {
             44.0
         };
     }
     match &widget.input {
-        Input::Slider { .. } => 56.0,
+        Input::Slider { .. } | Input::SampleSlider(_) => 56.0,
         Input::Choice { options, .. } => {
             let rect = Rect {
                 x: 0.0,
@@ -100,6 +103,12 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
 /// A slider's track, from its left to its right end, relative to the surface.
 pub fn slider_track(rect: &Rect) -> (f32, f32) {
     (rect.x + 48.0, rect.x + rect.w - 16.0)
+}
+
+/// Leave eight DIPs around the thumb so rounding a zero-percent press
+/// to display pixels cannot toggle mute on either surface.
+pub fn slider_grab_start(rect: &Rect) -> f32 {
+    slider_track(rect).0 - 8.0
 }
 
 /// The slider value at surface coordinate `x`.

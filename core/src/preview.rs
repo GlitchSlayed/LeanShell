@@ -47,6 +47,39 @@ const SAMPLES: [(&str, &str); ROWS] = [
     ("Paint", "mspaint"),
 ];
 
+/// A mixer sample contains only the values needed to draw it. In particular,
+/// there is no audio endpoint, process ID or command to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleLevel {
+    pub value: u32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum LevelChange {
+    Set(u32),
+    Shift(i8),
+    Toggle,
+}
+
+impl SampleLevel {
+    pub fn change(&mut self, change: LevelChange) -> bool {
+        let before = *self;
+        match change {
+            LevelChange::Toggle => self.muted = !self.muted,
+            LevelChange::Set(percent) => {
+                self.value = percent.min(100);
+                self.muted = false;
+            }
+            LevelChange::Shift(step) => {
+                self.value = self.value.saturating_add_signed(i32::from(step)).min(100);
+                self.muted = false;
+            }
+        }
+        *self != before
+    }
+}
+
 /// No launch target, command, copy payload, or action can leave this module.
 #[derive(Debug)]
 pub struct Row {
@@ -133,6 +166,36 @@ impl Catalogue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_levels_clamp_and_mute_without_losing_the_previous_level() {
+        for value in 0..=100 {
+            for muted in [false, true] {
+                let mut level = SampleLevel { value, muted };
+                let before = level;
+                assert!(level.change(LevelChange::Toggle));
+                assert_eq!(level.value, value);
+                assert!(level.change(LevelChange::Toggle));
+                assert_eq!(level, before);
+                for step in i8::MIN..=i8::MAX {
+                    let mut next = level;
+                    let changed = next.change(LevelChange::Shift(step));
+                    assert_eq!(next.value, (i64::from(value) + i64::from(step)).clamp(0, 100) as u32);
+                    assert!(!next.muted);
+                    assert_eq!(changed, level != next);
+                }
+                level.change(LevelChange::Set(u32::MAX));
+                assert_eq!(
+                    level,
+                    SampleLevel {
+                        value: 100,
+                        muted: false
+                    }
+                );
+                assert!(!level.change(LevelChange::Set(100)));
+            }
+        }
+    }
 
     #[test]
     fn keeps_existing_dispatch_for_non_preview_args() {

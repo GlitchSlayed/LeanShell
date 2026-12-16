@@ -22,6 +22,8 @@ The **LeanShell Preview** window uses the launcher renderer with six sample apps
 
 Press **F2** to try the calendar without opening a live session. This sample always starts on **February 29, 2028 at 12:34**. Click dates or use the arrow keys and **Page Up/Down**. **Enter** switches between week and month, **Home** returns to the sample date, and **Tab** changes the theme. **F2** takes you back to your search with the selection intact.
 
+Press **F3** for a mixer with four simulated channels. Click or drag a track, or choose a channel with **↑ / ↓** and adjust it with **← / →**. Click a speaker or press **Enter** to mute it. **Home** and **End** set the level to 0% and 100%. **F3** returns to search. The sample resets when closed and never reads or changes system audio.
+
 Preview runs before normal startup. It doesn't register a shell, stop Explorer, change settings, install hooks or start a live index. Rows don't launch programs, execute commands or copy results. It tests the launcher, **not** the dock or shell takeover. See the [preview checklist](docs/vm-testing.md#non-installing-launcher-preview) for behavior to verify on Windows.
 
 ## Using the full shell

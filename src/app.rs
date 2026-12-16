@@ -44,8 +44,6 @@ use crate::taskbar::{self, Outcome, TaskbarWorker, WM_TASKBAR_RESULT};
 use crate::theme::Palette;
 use crate::{hotkey, launch, system, tray, util};
 
-/// How far left of a slider's track, in DIPs, a press still grabs it.
-const SLIDER_GRAB: f32 = 8.0;
 /// Drives the scripted capture of the dock and the launcher.
 const REEL_TIMER: usize = 96;
 const REEL_MS: u32 = 50;
@@ -2937,7 +2935,7 @@ impl Launcher {
             return false;
         }
         // The speaker and the name are not the track: a click there mutes.
-        if sx < nav::slider_track(&open.rects[index]).0 - SLIDER_GRAB {
+        if sx < nav::slider_grab_start(&open.rects[index]) {
             return false;
         }
         self.slider_drag = Some((widget.id.clone(), None));

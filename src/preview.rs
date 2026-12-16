@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use leanshell_core::calendar::{Change, Cursor, Date};
-use leanshell_core::preview::{Catalogue, ROWS};
+use leanshell_core::preview::{Catalogue, LevelChange, ROWS, SampleLevel};
 use leanshell_render::{Rect, calendar};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -18,7 +18,7 @@ use windows::core::{Error, Result, w};
 use crate::editor::Editor;
 use crate::render::{Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{Action, Kind, ResultItem};
-use crate::surface::{Input, Widget, calendar_key};
+use crate::surface::{Input, Widget, calendar_key, nav};
 use crate::theme::Palette;
 use crate::util::utf16_offset;
 
@@ -29,7 +29,106 @@ struct Preview {
     results: Vec<ResultItem>,
     selected: usize,
     dark: bool,
-    calendar: Option<SampleCalendar>,
+    sample: Option<Sample>,
+}
+
+enum Sample {
+    Calendar(SampleCalendar),
+    Mixer(SampleMixer),
+}
+
+fn surface_point(lp: LPARAM, dpi: u32) -> (f32, f32) {
+    let scale = 96.0 / dpi.max(1) as f32;
+    let (ox, oy) = layout::surface_origin(false);
+    (lp.0 as i16 as f32 * scale - ox, (lp.0 >> 16) as i16 as f32 * scale - oy)
+}
+
+struct SampleMixer {
+    widgets: Vec<Widget>,
+    rects: Vec<Rect>,
+    focus: usize,
+    dragging: bool,
+}
+
+impl SampleMixer {
+    fn sample() -> Self {
+        // Build these four rows only on F3, not for each paint or adjustment.
+        let widgets: Vec<_> = [
+            ("Studio speakers", 64, false),
+            ("Music", 38, false),
+            ("Voice chat", 76, true),
+            ("Browser", 24, false),
+        ]
+        .into_iter()
+        .map(|(label, value, muted)| Widget::sample_slider(label, SampleLevel { value, muted }))
+        .collect();
+        let rects = nav::layout(&widgets, layout::surface_width());
+        Self {
+            widgets,
+            rects,
+            focus: 0,
+            dragging: false,
+        }
+    }
+
+    fn frame(&self) -> SurfaceFrame<'_> {
+        SurfaceFrame {
+            widgets: &self.widgets,
+            rects: &self.rects,
+            focus: self.focus,
+            stop: 0,
+            scroll: 0.0,
+            rows: ROWS,
+        }
+    }
+
+    fn navigate(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, dpi: u32) -> bool {
+        let old = self.focus;
+        let edit = match msg {
+            WM_KEYDOWN => {
+                self.dragging = false;
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_UP => {
+                        self.focus = self.focus.saturating_sub(1);
+                        None
+                    }
+                    VK_DOWN => {
+                        self.focus = (self.focus + 1).min(self.widgets.len() - 1);
+                        None
+                    }
+                    VK_LEFT => Some(LevelChange::Shift(-5)),
+                    VK_RIGHT => Some(LevelChange::Shift(5)),
+                    VK_HOME => Some(LevelChange::Set(0)),
+                    VK_END => Some(LevelChange::Set(100)),
+                    VK_RETURN if lp.0 & (1 << 30) == 0 => Some(LevelChange::Toggle),
+                    _ => return false,
+                }
+            }
+            WM_LBUTTONDOWN => {
+                self.dragging = false;
+                let (x, y) = surface_point(lp, dpi);
+                let Some(index) = self.rects.iter().position(|r| r.contains(x, y)) else {
+                    return false;
+                };
+                self.focus = index;
+                let r = &self.rects[index];
+                if x < nav::slider_grab_start(r) {
+                    Some(LevelChange::Toggle)
+                } else if y >= r.y + 28.0 {
+                    self.dragging = true;
+                    Some(LevelChange::Set(nav::slider_value(r, x)))
+                } else {
+                    None
+                }
+            }
+            WM_MOUSEMOVE if self.dragging => {
+                let (x, _) = surface_point(lp, dpi);
+                Some(LevelChange::Set(nav::slider_value(&self.rects[self.focus], x)))
+            }
+            _ => return false,
+        };
+        edit.is_some_and(|change| self.widgets[self.focus].edit_sample(change)) || old != self.focus
+    }
 }
 
 /// Exercise the real grid without opening the surface library or starting
@@ -72,10 +171,7 @@ impl SampleCalendar {
                 key => calendar_key(key),
             },
             WM_LBUTTONDOWN => {
-                let scale = 96.0 / dpi.max(1) as f32;
-                let (ox, oy) = layout::surface_origin(false);
-                let x = lp.0 as i16 as f32 * scale - ox;
-                let y = (lp.0 >> 16) as i16 as f32 * scale - oy;
+                let (x, y) = surface_point(lp, dpi);
                 calendar::hit(&self.bounds, view, x, y)
             }
             _ => None,
@@ -101,7 +197,7 @@ impl Preview {
             results: Vec::with_capacity(ROWS),
             selected: 0,
             dark: true,
-            calendar: None,
+            sample: None,
         };
         view.refresh();
         Ok(view)
@@ -120,34 +216,37 @@ impl Preview {
     }
 
     fn paint(&mut self, hwnd: HWND) -> Result<()> {
-        let showing_calendar = self.calendar.is_some();
-        let text = if showing_calendar { "" } else { self.editor.text() };
+        let (surface, chip, placeholder) = match &self.sample {
+            Some(Sample::Calendar(calendar)) => {
+                (Some(calendar.frame()), "Calendar", "Sample date · F2 returns to search")
+            }
+            Some(Sample::Mixer(mixer)) => (Some(mixer.frame()), "Sample mixer", "← → level · Enter mute · F3 back"),
+            None => (None, "Preview", "Try vsc, café or 2+2"),
+        };
+        let showing_sample = surface.is_some();
+        let text = if showing_sample { "" } else { self.editor.text() };
         let frame = Frame {
             palette: &Palette::new(self.dark, false),
             text,
-            caret: if showing_calendar {
+            caret: if showing_sample {
                 0
             } else {
                 utf16_offset(text, self.editor.caret())
             },
-            anchor: if showing_calendar {
+            anchor: if showing_sample {
                 0
             } else {
                 utf16_offset(text, self.editor.anchor())
             },
-            caret_visible: !showing_calendar,
-            placeholder: if showing_calendar {
-                "Sample date · F2 returns to search"
-            } else {
-                "Try vsc, café or 2+2"
-            },
-            chip: Some(if showing_calendar { "Calendar" } else { "Preview" }),
-            results: if showing_calendar { &[] } else { &self.results },
+            caret_visible: !showing_sample,
+            placeholder,
+            chip: Some(chip),
+            results: if showing_sample { &[] } else { &self.results },
             selected: self.selected,
             scroll: 0,
             rows: self.results.len(),
             icons: &HashMap::new(),
-            surface: self.calendar.as_ref().map(SampleCalendar::frame),
+            surface,
             bottom: false,
             opacity: 1.0,
             dock_opacity: 0.0,
@@ -158,14 +257,31 @@ impl Preview {
         self.renderer.draw(hwnd, &frame, |_| Ok(()))
     }
 
+    fn stop_drag(&mut self) {
+        if let Some(Sample::Mixer(sample)) = &mut self.sample {
+            sample.dragging = false;
+        }
+    }
+
     fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, dpi: u32) -> bool {
         if msg == WM_KEYDOWN && lp.0 & (1 << 30) == 0 {
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_F2 => {
                     self.editor.cancel_pending_utf16();
-                    if self.calendar.take().is_none() {
-                        self.calendar = SampleCalendar::sample();
-                    }
+                    self.sample = if matches!(self.sample, Some(Sample::Calendar(_))) {
+                        None
+                    } else {
+                        SampleCalendar::sample().map(Sample::Calendar)
+                    };
+                    return true;
+                }
+                VK_F3 => {
+                    self.editor.cancel_pending_utf16();
+                    self.sample = if matches!(self.sample, Some(Sample::Mixer(_))) {
+                        None
+                    } else {
+                        Some(Sample::Mixer(SampleMixer::sample()))
+                    };
                     return true;
                 }
                 VK_TAB => {
@@ -175,8 +291,10 @@ impl Preview {
                 _ => {}
             }
         }
-        if let Some(calendar) = &mut self.calendar {
-            return calendar.navigate(msg, wp, lp, dpi);
+        match &mut self.sample {
+            Some(Sample::Calendar(calendar)) => return calendar.navigate(msg, wp, lp, dpi),
+            Some(Sample::Mixer(mixer)) => return mixer.navigate(msg, wp, lp, dpi),
+            None => {}
         }
         match msg {
             WM_CHAR => {
@@ -297,7 +415,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
                 let _ = DestroyWindow(hwnd);
             }
-            WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN => {
+            // MK_LBUTTON is bit zero. Drag only within this window and do
+            // not capture input from another app or from the desktop.
+            WM_MOUSEMOVE if wp.0 & 1 == 0 => with_view(Preview::stop_drag),
+            WM_LBUTTONUP => with_view(Preview::stop_drag),
+            WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_MOUSEMOVE => {
                 let dpi = GetDpiForWindow(hwnd).max(1);
                 with_view(|view| {
                     if view.input(msg, wp, lp, dpi) {
@@ -305,7 +427,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 });
             }
-            WM_KILLFOCUS => with_view(|view| view.editor.cancel_pending_utf16()),
+            WM_KILLFOCUS => with_view(|view| {
+                view.stop_drag();
+                view.editor.cancel_pending_utf16();
+            }),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -349,7 +474,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
-            w!("LeanShell Preview · F2 calendar · Tab theme · Esc closes"),
+            w!("LeanShell Preview · F2 calendar · F3 mixer · Tab theme · Esc closes"),
             style(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -382,6 +507,49 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicking_the_zero_thumb_at_fractional_scaling_never_mutes() {
+        let mut mixer = SampleMixer::sample();
+        let (ox, oy) = layout::surface_origin(false);
+        for dpi in [96, 110, 120, 144, 168, 192, 240, 288, 384] {
+            for i in 0..mixer.rects.len() {
+                let r = &mixer.rects[i];
+                let x = ((ox + nav::slider_track(r).0) * dpi as f32 / 96.0).round() as isize;
+                let y = ((oy + r.y + 40.0) * dpi as f32 / 96.0).round() as isize;
+                mixer.navigate(WM_LBUTTONDOWN, WPARAM(1), LPARAM((y << 16) | x), dpi);
+                assert_eq!(
+                    mixer.widgets[i].input,
+                    Input::SampleSlider(SampleLevel { value: 0, muted: false })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixer_rows_have_no_live_targets_or_actions() {
+        let mut mixer = SampleMixer::sample();
+        let frame = mixer.frame();
+        assert!(nav::content_height(frame.rects) <= layout::ROW_H * frame.rows as f32);
+        for row in frame.widgets {
+            assert!(matches!(row.input, Input::SampleSlider(_)));
+            assert!(row.activate(0).is_none() && row.command_at(0).is_none());
+        }
+        for key in [VK_DOWN, VK_END, VK_RETURN] {
+            assert!(mixer.navigate(WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(0), 96));
+        }
+        assert_eq!(mixer.focus, 1);
+        assert!(!mixer.navigate(WM_KEYDOWN, WPARAM(VK_RETURN.0.into()), LPARAM(1 << 30), 96));
+        assert_eq!(
+            mixer.widgets[1].input,
+            Input::SampleSlider(SampleLevel {
+                value: 100,
+                muted: true
+            })
+        );
+        assert!(!mixer.navigate(WM_CHAR, WPARAM(65), LPARAM(0), 96));
+        assert!(!mixer.navigate(WM_LBUTTONDOWN, WPARAM(0), LPARAM(0), 144));
+    }
 
     #[test]
     fn sample_is_inert_and_keeps_its_own_fixed_today() {
