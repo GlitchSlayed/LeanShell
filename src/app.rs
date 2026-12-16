@@ -2184,7 +2184,17 @@ impl Launcher {
         }
     }
 
-    fn on_key(&mut self, vk: VIRTUAL_KEY) -> bool {
+    fn on_key(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
+        if repeat {
+            // Repeating Backspace can erase a filter but must not then back
+            // out of a panel. The Wi-Fi password has its own separate editor.
+            let back_leaves = (self.scope.is_some() || self.surface.is_some())
+                && self.editor.text().is_empty()
+                && !matches!(self.radios.phase, surface::radios::Phase::Password(_));
+            if needs_fresh_press(vk, back_leaves) {
+                return true;
+            }
+        }
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         if self.surface.is_some() && self.on_surface_key(vk, ctrl, shift) {
@@ -2268,7 +2278,7 @@ impl Launcher {
         }
     }
 
-    fn on_char(&mut self, unit: u16) {
+    fn on_char(&mut self, unit: u16, repeat: bool) {
         if matches!(self.radios.phase, surface::radios::Phase::Password(_)) {
             if unit >= 32 && unit != 127 && self.radios.password.len() < 128 {
                 self.radios.password.push(unit);
@@ -2278,7 +2288,10 @@ impl Launcher {
         }
         // Space presses the focused widget, unless it is part of a filter.
         if unit == u16::from(b' ') && self.surface.is_some() && self.editor.text().is_empty() {
-            self.activate_surface();
+            // TranslateMessage also posts WM_CHAR for a held Space.
+            if !repeat {
+                self.activate_surface();
+            }
             return;
         }
         if self.editor.push_utf16(unit) {
@@ -3134,6 +3147,18 @@ fn loword(v: usize) -> u32 {
     (v & 0xFFFF) as u32
 }
 
+// Bit 30 is the previous key state for WM_KEYDOWN, WM_SYSKEYDOWN and
+// WM_CHAR. The low-word count alone cannot distinguish a fresh press.
+fn was_down(lparam: LPARAM) -> bool {
+    lparam.0 & (1 << 30) != 0
+}
+
+/// A held Enter must not confirm its own prompt or operate the first
+/// control in a newly opened panel. Escape leaves one level at a time.
+fn needs_fresh_press(key: VIRTUAL_KEY, back_leaves: bool) -> bool {
+    matches!(key, VK_RETURN | VK_ESCAPE) || (key == VK_BACK && back_leaves)
+}
+
 fn mouse_pos(lparam: LPARAM) -> (i32, i32) {
     (
         (lparam.0 & 0xFFFF) as i16 as i32,
@@ -3339,7 +3364,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         l.show();
                     }
                     util::perf::input("key_to_content");
-                    l.on_char(if step.is_multiple_of(6) { 8 } else { 101 });
+                    l.on_char(if step.is_multiple_of(6) { 8 } else { 101 }, false);
                     l.paint();
                 } else if scenario == "slide" {
                     if let Some(dock) = &mut l.dock {
@@ -3415,7 +3440,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // apps by their paths on this PC.
                     29 => {
                         for unit in b"note" {
-                            l.on_char((*unit).into());
+                            l.on_char((*unit).into(), false);
                         }
                         l.paint();
                     }
@@ -3477,20 +3502,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // in front. Keys typed then must not edit a launcher no one sees.
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR if with_launcher(|l| !l.visible) == Some(true) => {}
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            // Holding Enter must not toggle a radio again after its worker finishes.
-            if wparam.0 == VK_RETURN.0 as usize
-                && lparam.0 & (1 << 30) != 0
-                && with_launcher(|l| l.radios.wifi.is_some()) == Some(true)
-            {
-                return LRESULT(0);
-            }
-            if with_launcher(|l| l.on_key(VIRTUAL_KEY(wparam.0 as u16))) == Some(true) {
+            if with_launcher(|l| l.on_key(VIRTUAL_KEY(wparam.0 as u16), was_down(lparam))) == Some(true) {
                 return LRESULT(0);
             }
         }
         WM_CHAR => {
             util::perf::input("key_to_content");
-            with_launcher(|l| l.on_char(wparam.0 as u16));
+            with_launcher(|l| l.on_char(wparam.0 as u16, was_down(lparam)));
             return LRESULT(0);
         }
         // Suppress the Windows beep for Alt shortcuts handled by the launcher.
@@ -3823,6 +3841,24 @@ mod tests {
             assert_eq!(panel.query, "mixer");
             previous = Some(panel);
             filter.set_text("transient");
+        }
+    }
+
+    #[test]
+    fn holding_a_key_cannot_confirm_or_leave_two_views() {
+        use super::{LPARAM, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_TAB, needs_fresh_press, was_down};
+        for word in [1, 7, 0xffff, 0x211c0001] {
+            assert!(!was_down(LPARAM(word)));
+            assert!(was_down(LPARAM(word | (1 << 30))));
+        }
+        for empty in [false, true] {
+            for key in [VK_ESCAPE, VK_RETURN] {
+                assert!(needs_fresh_press(key, empty));
+            }
+            for key in [VK_LEFT, VK_DOWN, VK_TAB] {
+                assert!(!needs_fresh_press(key, empty));
+            }
+            assert_eq!(needs_fresh_press(VK_BACK, empty), empty);
         }
     }
 
