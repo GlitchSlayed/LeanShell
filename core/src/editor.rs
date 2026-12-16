@@ -1,4 +1,4 @@
-//! Search box text editing: caret, selection and movement by word.
+//! Single-line text editing: caret, selection and movement by word.
 //! Positions use byte offsets at character boundaries.
 
 use std::ops::Range;
@@ -63,6 +63,12 @@ impl Editor {
         self.text.replace_range(range.clone(), s);
         self.caret = range.start + s.len();
         self.anchor = self.caret;
+    }
+
+    /// A focus change can interrupt a multi-message character. Retain the
+    /// draft, selection and caret but never pair units across focus changes.
+    pub fn cancel_pending_utf16(&mut self) {
+        self.high_surrogate = None;
     }
 
     /// Buffers UTF-16 surrogate pairs from separate `WM_CHAR` messages.
@@ -243,6 +249,18 @@ mod tests {
         e.clear();
         assert!(!e.push_utf16(0xDE00));
         assert_eq!((e.text(), e.selection()), ("", 0..0));
+    }
+
+    #[test]
+    fn interrupted_input_preserves_draft_and_selection() {
+        let mut editor = typed("draft 💡");
+        editor.left(false, true);
+        assert!(!editor.push_utf16(0xD83D));
+        editor.cancel_pending_utf16();
+        assert!(!editor.push_utf16(0xDE00));
+        assert_eq!(editor.text(), "draft 💡");
+        assert_eq!(editor.selected_text(), "💡");
+        assert_eq!(editor.caret(), 6);
     }
 
     #[test]

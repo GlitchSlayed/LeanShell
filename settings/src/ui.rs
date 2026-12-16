@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use leanshell_core::editor::Editor;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -101,15 +102,54 @@ enum TextField {
     ExcludeFolder,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl TextField {
+    fn setting(self, config: &Config) -> Option<(&'static str, &str)> {
+        Some(match self {
+            Self::DockColor => ("dock_color", &config.dock_color),
+            Self::WmBorderColor => ("wm_border_color", &config.wm_border_color),
+            Self::SearchUrl => ("search_url", &config.search_url),
+            Self::ExcludeFolder => return None,
+        })
+    }
+}
+
 enum ActiveInput {
     None,
     HotkeyCapture,
-    Text {
-        field: TextField,
-        buffer: String,
-        caret: usize,
-    },
+    Text { field: TextField, editor: Editor },
+}
+
+impl ActiveInput {
+    fn draft(field: TextField, config: &Config, exclusion: &str) -> Self {
+        let mut editor = Editor::default();
+        editor.set_text(field.setting(config).map_or(exclusion, |(_, value)| value));
+        Self::Text { field, editor }
+    }
+
+    fn display<'a>(&'a self, field: TextField, saved: &'a str) -> (&'a str, Option<usize>) {
+        match self {
+            Self::Text { field: current, editor } if *current == field => (editor.text(), Some(editor.caret())),
+            _ => (saved, None),
+        }
+    }
+
+    fn pending_change(&self, config: &Config) -> Option<(&'static str, &str)> {
+        let Self::Text { field, editor } = self else {
+            return None;
+        };
+        let (key, saved) = field.setting(config)?;
+        let value = editor.text().trim();
+        (editor.text() != saved && value != saved).then_some((key, value))
+    }
+
+    fn type_unit(&mut self, unit: u16) -> Option<bool> {
+        let Self::Text { editor, .. } = self else { return None };
+        Some(if unit == u16::from(b'\x08') {
+            editor.backspace(false)
+        } else {
+            editor.push_utf16(unit)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,9 +541,6 @@ struct SettingsApp {
     scroll_y: f32,
     max_scroll: f32,
     active_input: ActiveInput,
-    dock_color_buf: String,
-    wm_border_color_buf: String,
-    search_url_buf: String,
     exclude_input_buf: String,
     status_message: String,
     update_status: String,
@@ -526,9 +563,6 @@ impl SettingsApp {
         let config = store.as_ref().and_then(|s| s.load().ok()).unwrap_or_default();
         let pins_path = config_path.as_ref().map(|p| p.with_file_name("dock-pins.toml"));
         let pinned_count = pins_path.as_ref().map(|p| crate::pins::load(p).len()).unwrap_or(0);
-        let dock_color_buf = config.dock_color.clone();
-        let wm_border_color_buf = config.wm_border_color.clone();
-        let search_url_buf = config.search_url.clone();
 
         let renderer = Renderer::new(dpi)?;
         let initial_page = page.map(Page::from_arg).unwrap_or(Page::General);
@@ -556,9 +590,6 @@ impl SettingsApp {
             scroll_y: 0.0,
             max_scroll: 0.0,
             active_input: ActiveInput::None,
-            dock_color_buf,
-            wm_border_color_buf,
-            search_url_buf,
             exclude_input_buf: String::new(),
             status_message: String::new(),
             update_status: if crate::channel::NIGHTLY {
@@ -594,25 +625,24 @@ impl SettingsApp {
         }
     }
 
-    fn set_key(&mut self, key: &str, value: toml_edit::Value) {
+    fn set_key(&mut self, key: &str, value: toml_edit::Value) -> bool {
         let Some(ref store) = self.store else {
             self.status_message = "Config file path is unavailable.".into();
-            return;
+            return false;
         };
         match store.set(key, value) {
             Ok(updated) => {
                 self.config = updated;
-                self.dock_color_buf = self.config.dock_color.clone();
-                self.wm_border_color_buf = self.config.wm_border_color.clone();
-                self.search_url_buf = self.config.search_url.clone();
                 self.status_message.clear();
                 crate::system::notify_launcher();
                 if key == "theme" {
                     self.sync_title_bar();
                 }
+                true
             }
             Err(e) => {
                 self.status_message = e;
+                false
             }
         }
     }
@@ -734,16 +764,21 @@ impl SettingsApp {
             .find(|(r, _)| r.contains(dip_x, dip_y))
             .map(|(_, a)| a.clone())
         else {
-            // Clicking empty space commits active text edits if any.
             self.commit_active_text();
-            self.active_input = ActiveInput::None;
             self.invalidate();
             return;
         };
 
-        if !matches!(action, HitAction::ActivateText { .. } | HitAction::StartHotkeyCapture) {
-            self.commit_active_text();
-            self.active_input = ActiveInput::None;
+        if matches!((&self.active_input, &action),
+            (ActiveInput::Text { field, .. }, HitAction::ActivateText { field: next }) if field == next
+        ) {
+            return;
+        }
+        // A failed validation or save keeps the draft editable. Never let the
+        // next action overwrite it (or dismiss the error) on the same click.
+        if !self.commit_active_text() {
+            self.invalidate();
+            return;
         }
 
         match action {
@@ -829,33 +864,21 @@ impl SettingsApp {
                 self.status_message = "Press a new shortcut (e.g. Alt+Space), or Esc to cancel.".into();
             }
             HitAction::ActivateText { field } => {
-                let text = match field {
-                    TextField::DockColor => self.dock_color_buf.clone(),
-                    TextField::WmBorderColor => self.wm_border_color_buf.clone(),
-                    TextField::SearchUrl => self.search_url_buf.clone(),
-                    TextField::ExcludeFolder => self.exclude_input_buf.clone(),
-                };
-                let caret = text.len();
-                self.active_input = ActiveInput::Text {
-                    field,
-                    buffer: text,
-                    caret,
-                };
+                self.status_message.clear();
+                self.active_input = ActiveInput::draft(field, &self.config, &self.exclude_input_buf);
             }
             HitAction::ApplyColorSwatch { key, value } => {
-                if key == "dock_color" {
-                    self.dock_color_buf = value.into();
-                } else if key == "wm_border_color" {
-                    self.wm_border_color_buf = value.into();
-                }
                 self.set_key(key, value.into());
             }
             HitAction::ApplySearchPreset(url) => {
-                self.search_url_buf = url.into();
                 self.set_key("search_url", url.into());
             }
             HitAction::AddExcludeFolder => {
                 self.commit_exclude_add();
+                if !self.exclude_input_buf.trim().is_empty() {
+                    self.active_input =
+                        ActiveInput::draft(TextField::ExcludeFolder, &self.config, &self.exclude_input_buf);
+                }
             }
             HitAction::RemoveExcludeFolder(idx) => {
                 let mut list = self.config.file_search_exclude.clone();
@@ -963,49 +986,48 @@ impl SettingsApp {
     }
 
     fn commit_exclude_add(&mut self) {
-        let trimmed = self.exclude_input_buf.trim().to_string();
+        let trimmed = self.exclude_input_buf.trim();
         if trimmed.is_empty() {
             return;
         }
-        let mut list = self.config.file_search_exclude.clone();
-        if !list.iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
-            list.push(trimmed);
-            let arr: toml_edit::Array = list.into_iter().collect();
-            self.set_key("file_search_exclude", toml_edit::Value::Array(arr));
-        }
-        self.exclude_input_buf.clear();
-        if let ActiveInput::Text {
-            field: TextField::ExcludeFolder,
-            buffer,
-            caret,
-        } = &mut self.active_input
+        if !self
+            .config
+            .file_search_exclude
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(trimmed))
         {
-            buffer.clear();
-            *caret = 0;
-        }
-    }
-
-    fn commit_active_text(&mut self) {
-        let active = std::mem::replace(&mut self.active_input, ActiveInput::None);
-        if let ActiveInput::Text { field, buffer, .. } = active {
-            match field {
-                TextField::DockColor => {
-                    self.dock_color_buf = buffer.trim().to_string();
-                    self.set_key("dock_color", self.dock_color_buf.as_str().into());
-                }
-                TextField::WmBorderColor => {
-                    self.wm_border_color_buf = buffer.trim().to_string();
-                    self.set_key("wm_border_color", self.wm_border_color_buf.as_str().into());
-                }
-                TextField::SearchUrl => {
-                    self.search_url_buf = buffer.trim().to_string();
-                    self.set_key("search_url", self.search_url_buf.as_str().into());
-                }
-                TextField::ExcludeFolder => {
-                    self.exclude_input_buf = buffer;
-                }
+            let arr: toml_edit::Array = self
+                .config
+                .file_search_exclude
+                .iter()
+                .map(String::as_str)
+                .chain([trimmed])
+                .collect();
+            if !self.set_key("file_search_exclude", toml_edit::Value::Array(arr)) {
+                return;
             }
         }
+        self.exclude_input_buf.clear();
+    }
+
+    fn commit_active_text(&mut self) -> bool {
+        if let Some((key, value)) = self.active_input.pending_change(&self.config)
+            && !self.set_key(key, value.into())
+        {
+            return false;
+        }
+        if let ActiveInput::Text {
+            field: TextField::ExcludeFolder,
+            editor,
+        } = &self.active_input
+        {
+            editor.text().clone_into(&mut self.exclude_input_buf);
+        }
+        if !matches!(self.active_input, ActiveInput::None) {
+            self.status_message.clear();
+        }
+        self.active_input = ActiveInput::None;
+        true
     }
 
     fn handle_key_down(&mut self, vk: u16) -> bool {
@@ -1039,45 +1061,32 @@ impl SettingsApp {
             return true;
         }
 
-        if let ActiveInput::Text { field, buffer, caret } = &mut self.active_input {
-            let field_copy = *field;
+        if let ActiveInput::Text { field, editor } = &mut self.active_input {
             match vk {
-                x if x == VK_LEFT.0 => {
-                    *caret = prev_char_boundary(buffer, *caret);
-                    self.sync_live_buffer(field_copy);
-                }
-                x if x == VK_RIGHT.0 => {
-                    *caret = next_char_boundary(buffer, *caret);
-                    self.sync_live_buffer(field_copy);
-                }
-                x if x == VK_HOME.0 => {
-                    *caret = 0;
-                    self.sync_live_buffer(field_copy);
-                }
-                x if x == VK_END.0 => {
-                    *caret = buffer.len();
-                    self.sync_live_buffer(field_copy);
-                }
+                x if x == VK_LEFT.0 => editor.left(false, false),
+                x if x == VK_RIGHT.0 => editor.right(false, false),
+                x if x == VK_HOME.0 => editor.home(false),
+                x if x == VK_END.0 => editor.end(false),
                 x if x == VK_DELETE.0 => {
-                    if *caret < buffer.len() {
-                        let next = next_char_boundary(buffer, *caret);
-                        buffer.drain(*caret..next);
-                        self.sync_live_buffer(field_copy);
+                    if editor.delete(false) {
+                        self.status_message.clear();
                     }
                 }
                 x if x == VK_RETURN.0 => {
-                    if field_copy == TextField::ExcludeFolder {
-                        self.exclude_input_buf = buffer.clone();
+                    if *field == TextField::ExcludeFolder {
+                        self.commit_active_text();
                         self.commit_exclude_add();
+                        self.active_input =
+                            ActiveInput::draft(TextField::ExcludeFolder, &self.config, &self.exclude_input_buf);
                     } else {
                         self.commit_active_text();
                     }
                 }
                 x if x == VK_ESCAPE.0 => {
+                    if *field == TextField::ExcludeFolder {
+                        self.exclude_input_buf.clear();
+                    }
                     self.active_input = ActiveInput::None;
-                    self.dock_color_buf = self.config.dock_color.clone();
-                    self.wm_border_color_buf = self.config.wm_border_color.clone();
-                    self.search_url_buf = self.config.search_url.clone();
                     self.status_message.clear();
                 }
                 _ => return false,
@@ -1088,42 +1097,14 @@ impl SettingsApp {
         false
     }
 
-    fn sync_live_buffer(&mut self, field: TextField) {
-        if let ActiveInput::Text { buffer, .. } = &self.active_input {
-            match field {
-                TextField::DockColor => self.dock_color_buf = buffer.clone(),
-                TextField::WmBorderColor => self.wm_border_color_buf = buffer.clone(),
-                TextField::SearchUrl => self.search_url_buf = buffer.clone(),
-                TextField::ExcludeFolder => self.exclude_input_buf = buffer.clone(),
-            }
-        }
-    }
-
     fn handle_char(&mut self, ch_code: u16) -> bool {
-        let Some(ch) = char::from_u32(u32::from(ch_code)) else {
+        let Some(changed) = self.active_input.type_unit(ch_code) else {
             return false;
         };
-        let ActiveInput::Text { field, buffer, caret } = &mut self.active_input else {
-            return false;
-        };
-        let field_copy = *field;
-        if ch_code == u16::from(b'\x08') {
-            if *caret > 0 {
-                let prev = prev_char_boundary(buffer, *caret);
-                buffer.drain(prev..*caret);
-                *caret = prev;
-                self.sync_live_buffer(field_copy);
-                self.invalidate();
-            }
-            return true;
+        if changed {
+            self.status_message.clear();
+            self.invalidate();
         }
-        if ch.is_control() {
-            return false;
-        }
-        buffer.insert(*caret, ch);
-        *caret += ch.len_utf8();
-        self.sync_live_buffer(field_copy);
-        self.invalidate();
         true
     }
 
@@ -1170,29 +1151,6 @@ impl SettingsApp {
         }
         self.invalidate();
     }
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 {
-        i -= 1;
-        if s.is_char_boundary(i) {
-            return i;
-        }
-    }
-    0
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    if i >= s.len() {
-        return s.len();
-    }
-    i += 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 fn vk_to_hotkey_name(vk: u16) -> Option<String> {
@@ -1521,6 +1479,20 @@ impl<'a> Layout<'a> {
     }
 
     unsafe fn draw_card_frame(&mut self, h: f32, title: &str, desc: &str) -> Rect {
+        // SAFETY: The caller is in an active draw pass on this target.
+        unsafe { self.card_labels(h, title, desc, 210.0, 38.0, false) }
+    }
+
+    // Side controls and full-width inputs reserve different label areas.
+    unsafe fn card_labels(
+        &mut self,
+        h: f32,
+        title: &str,
+        desc: &str,
+        reserved_w: f32,
+        reserved_h: f32,
+        warn: bool,
+    ) -> Rect {
         let r = Rect {
             x: self.x,
             y: self.y,
@@ -1547,14 +1519,15 @@ impl<'a> Layout<'a> {
                 Rect {
                     x: r.x + 14.0,
                     y: title_y,
-                    w: (r.w - 210.0).max(160.0),
+                    w: (r.w - reserved_w).max(160.0),
                     h: 22.0,
                 }
                 .d2d(),
                 self.brush,
             );
             if !desc.is_empty() {
-                self.brush.SetColor(&self.p.subtext);
+                self.brush
+                    .SetColor(if warn { &self.p.warning_text } else { &self.p.subtext });
                 draw_text(
                     self.rt,
                     desc,
@@ -1562,8 +1535,8 @@ impl<'a> Layout<'a> {
                     Rect {
                         x: r.x + 14.0,
                         y: r.y + 32.0,
-                        w: (r.w - 210.0).max(160.0),
-                        h: h - 38.0,
+                        w: (r.w - reserved_w).max(160.0),
+                        h: h - reserved_h,
                     }
                     .d2d(),
                     self.brush,
@@ -1740,19 +1713,18 @@ impl<'a> Layout<'a> {
         text: &str,
         placeholder: &str,
         field: TextField,
-        active_input: &ActiveInput,
+        app: &SettingsApp,
     ) {
-        let caret = match active_input {
-            ActiveInput::Text { field: f, caret, .. } if *f == field => Some(*caret),
-            _ => None,
-        };
+        let (text, caret) = app.active_input.display(field, text);
         let active = caret.is_some();
+        let warn = active && !app.status_message.is_empty();
+        let desc = if warn { app.status_message.as_str() } else { desc };
         // SAFETY: Active BeginDraw on self.rt.
         unsafe {
-            let r = self.draw_card_frame(82.0, title, desc);
+            let r = self.card_labels(106.0, title, desc, 28.0, 74.0, warn);
             let box_r = Rect {
                 x: r.x + 14.0,
-                y: r.y + 44.0,
+                y: r.y + 68.0,
                 w: r.w - 28.0,
                 h: 28.0,
             };
@@ -1932,7 +1904,8 @@ unsafe fn draw_page_content(
 
     // SAFETY: Active BeginDraw on rt; all hit rects are in window DIPs matching WM_LBUTTONDOWN.
     unsafe {
-        if !app.status_message.is_empty() {
+        // Text validation is shown beside the field, even on a scrolled page.
+        if !app.status_message.is_empty() && !matches!(app.active_input, ActiveInput::Text { .. }) {
             l.banner(
                 &app.status_message,
                 app.status_message.contains("error")
@@ -2161,10 +2134,10 @@ unsafe fn draw_page_content(
                 l.text_box_card(
                     "Focused Border Color (#RRGGBB)",
                     "Press Enter after editing hex color, or pick a swatch below.",
-                    &app.wm_border_color_buf,
+                    &app.config.wm_border_color,
                     "#0891B2",
                     TextField::WmBorderColor,
-                    &app.active_input,
+                    app,
                 );
 
                 // Quick border swatches
@@ -2222,10 +2195,10 @@ unsafe fn draw_page_content(
                 l.text_box_card(
                     "Custom Surface Tint (#RRGGBB or #RRGGBBAA)",
                     "Leave empty to use default theme backdrop tint. Press Enter to save.",
-                    &app.dock_color_buf,
+                    &app.config.dock_color,
                     "Empty (Theme default)",
                     TextField::DockColor,
-                    &app.active_input,
+                    app,
                 );
 
                 let mut sx = l.x;
@@ -2271,10 +2244,10 @@ unsafe fn draw_page_content(
                 l.text_box_card(
                     "Web Search URL",
                     "Use {query} as placeholder. Press Enter to apply.",
-                    &app.search_url_buf,
+                    &app.config.search_url,
                     "https://www.google.com/search?q={query}",
                     TextField::SearchUrl,
-                    &app.active_input,
+                    app,
                 );
 
                 let mut sx = l.x;
@@ -2323,7 +2296,7 @@ unsafe fn draw_page_content(
                     &app.exclude_input_buf,
                     "Folder name...",
                     TextField::ExcludeFolder,
-                    &app.active_input,
+                    app,
                 );
                 let add_btn = Rect {
                     x: l.x + l.w - 110.0,
@@ -2672,6 +2645,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.invalidate();
             LRESULT(0)
         }
+        WM_KILLFOCUS => {
+            if let ActiveInput::Text { editor, .. } = &mut app.active_input {
+                editor.cancel_pending_utf16();
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if app.handle_key_down(wparam.0 as u16) {
                 LRESULT(0)
@@ -2702,6 +2681,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_renders_one_complete_unicode_scalar_and_backspaces_it_once() {
+        let config = Config::default();
+        let field = TextField::ExcludeFolder;
+        let mut draft = ActiveInput::draft(field, &config, "test");
+        assert_eq!(draft.type_unit(0xD83D), Some(false));
+        assert_eq!(draft.display(field, ""), ("test", Some(4)));
+        assert_eq!(draft.type_unit(0xDE00), Some(true));
+        assert_eq!(draft.display(field, ""), ("test😀", Some(8)));
+        assert_eq!(draft.display(TextField::SearchUrl, "saved"), ("saved", None));
+        assert_eq!(draft.type_unit(8), Some(true));
+        assert_eq!(draft.display(field, ""), ("test", Some(4)));
+        assert_eq!(draft.pending_change(&config), None);
+        assert_eq!(ActiveInput::HotkeyCapture.type_unit(65), None);
+    }
+
+    #[test]
+    fn focusing_or_reverting_a_field_does_not_write_config() {
+        let config = Config::default();
+        for field in [TextField::DockColor, TextField::WmBorderColor, TextField::SearchUrl] {
+            let mut draft = ActiveInput::draft(field, &config, "");
+            let (key, text) = field.setting(&config).unwrap();
+            assert_eq!(draft.pending_change(&config), None);
+            draft.type_unit(65);
+            let next = format!("{text}A");
+            assert_eq!(draft.pending_change(&config), Some((key, next.as_str())));
+            draft.type_unit(8);
+            draft.type_unit(32);
+            assert_eq!(draft.pending_change(&config), None);
+        }
+    }
 
     #[test]
     fn parses_cli_page_names() {

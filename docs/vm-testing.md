@@ -18,6 +18,13 @@ This is a verification checklist, not a record of a Windows test run. Use a disp
 4. Move between 100% and 150% displays in both directions. Check text, pointer hit testing, row edges, minimized/restore behavior and idleness with no input. Close one preview with another open; neither should affect the other. Confirm the clipboard, Explorer PID, work area, shell setting and LeanShell data files are unchanged after exit.
 5. Test mixed arguments **only in the portable routing tests**, not by invoking potentially mutating commands. Confirm error/invalid paths return without invoking standard CLI dispatch. Run `cargo test --locked --package leanshell-core preview::tests` for the pure cases.
 
+## Native Settings (not part of the preview)
+
+Use the standalone Settings executable from this build in a disposable guest with a test profile. Settings can create and edit a configuration file. Do not change startup, shell registration, service or hook options for these checks.
+
+- On **Search**, type a folder name containing a supplementary character such as `build😀`. Check Left, Right, Delete and Backspace treat that character as one unit. Esc discards the draft. Enter adds one exclusion and keeps the field ready for another. Remove the test entry.
+- Enter an invalid color or remove `{query}` from the URL. Enter or clicking elsewhere must keep the draft editable, leave the saved value intact and show the reason next to the field. Esc restores the saved value. Merely focusing a field and leaving it unchanged must not rewrite the file. Check descriptions and errors stay clear of the input at 100% and 150% scaling.
+
 ## Full-shell tests are separate
 
 Only with a disposable snapshot and authorization for a full-shell test:
