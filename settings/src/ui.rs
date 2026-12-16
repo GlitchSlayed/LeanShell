@@ -117,6 +117,15 @@ enum TextField {
 }
 
 impl TextField {
+    /// Show only the chosen RGB. Opacity depends on the backdrop, which
+    /// the Settings window does not reproduce.
+    fn swatch(self, text: &str) -> Option<u32> {
+        match self {
+            Self::DockColor | Self::WmBorderColor => leanshell_core::config::HexColor::parse(text).map(|c| c.rgb),
+            Self::SearchUrl | Self::ExcludeFolder => None,
+        }
+    }
+
     fn setting(self, config: &Config) -> Option<(&'static str, &str)> {
         Some(match self {
             Self::DockColor => ("dock_color", &config.dock_color),
@@ -211,6 +220,19 @@ enum HitAction {
 }
 
 impl HitAction {
+    /// Match against the saved setting, not the in-progress draft. URL
+    /// paths and query strings are case-sensitive; hex digits are not.
+    fn preset(self, saved: &str) -> (bool, Option<u32>) {
+        match self {
+            Self::ApplyColorSwatch { value, .. } => (
+                value.eq_ignore_ascii_case(saved.trim()),
+                leanshell_core::config::HexColor::parse(value).map(|c| c.rgb),
+            ),
+            Self::ApplySearchPreset(url) => (saved == url, None),
+            _ => (false, None),
+        }
+    }
+
     /// Keys are navigation anchors, not commands. Shell ownership and
     /// other sensitive actions can be revealed but never activated by Find.
     fn setting_key(self) -> Option<&'static str> {
@@ -2331,9 +2353,23 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// A neutral outline keeps both black and white samples visible on
+    /// light and dark cards. The swatch is part of the parent's hit target.
+    unsafe fn color_chip(&self, x: f32, y: f32, rgb: u32) {
+        let chip = Rect { x, y, w: 14.0, h: 14.0 }.rounded(4.0);
+        // SAFETY: The caller holds an active BeginDraw; the brush belongs to this target.
+        unsafe {
+            self.brush.SetColor(&rgba(rgb, 1.0));
+            self.rt.FillRoundedRectangle(&chip, self.brush);
+            self.brush.SetColor(&self.p.subtext);
+            self.rt.DrawRoundedRectangle(&chip, self.brush, 1.0, None);
+        }
+    }
+
     unsafe fn presets(
         &mut self,
         width: f32,
+        saved: &str,
         options: &[(&'static str, &'static str)],
         action: impl Fn(&'static str) -> HitAction,
     ) {
@@ -2349,16 +2385,33 @@ impl<'a> Layout<'a> {
                 w: width,
                 h: 26.0,
             };
+            let target = action(value);
+            let (selected, chip) = target.preset(saved);
             // SAFETY: This row is drawn within the caller's active BeginDraw.
             unsafe {
                 self.brush.SetColor(&self.p.pill_bg);
                 self.rt.FillRoundedRectangle(&r.rounded(6.0), self.brush);
-                self.brush.SetColor(&self.p.card_border);
-                self.rt.DrawRoundedRectangle(&r.rounded(6.0), self.brush, 1.0, None);
+                self.brush
+                    .SetColor(if selected { &self.p.accent } else { &self.p.card_border });
+                self.rt
+                    .DrawRoundedRectangle(&r.rounded(6.0), self.brush, if selected { 2.0 } else { 1.0 }, None);
+                let mut label = r;
+                if let Some(rgb) = chip {
+                    self.color_chip(r.x + 8.0, r.y + 6.0, rgb);
+                    label.x += 24.0;
+                    label.w -= 24.0;
+                }
                 self.brush.SetColor(&self.p.text);
-                draw_text(self.units, self.rt, name, &self.fm.center_small, r.d2d(), self.brush);
+                draw_text(
+                    self.units,
+                    self.rt,
+                    name,
+                    &self.fm.center_small,
+                    label.d2d(),
+                    self.brush,
+                );
             }
-            self.hits.push((r, action(value)));
+            self.hits.push((r, target));
             x += width + 6.0;
         }
         self.y += 38.0;
@@ -2393,6 +2446,10 @@ impl<'a> Layout<'a> {
             self.rt
                 .DrawRoundedRectangle(&box_r.rounded(6.0), self.brush, if active { 1.5 } else { 1.0 }, None);
 
+            let chip = field.swatch(text);
+            if let Some(rgb) = chip {
+                self.color_chip(box_r.x + box_r.w - 22.0, box_r.y + 7.0, rgb);
+            }
             let shown = if text.is_empty() && !active {
                 placeholder
             } else if let Some(caret) = caret {
@@ -2414,7 +2471,7 @@ impl<'a> Layout<'a> {
                 Rect {
                     x: box_r.x + 8.0,
                     y: box_r.y,
-                    w: box_r.w - 16.0,
+                    w: box_r.w - if chip.is_some() { 38.0 } else { 16.0 },
                     h: box_r.h,
                 }
                 .d2d(),
@@ -2739,7 +2796,7 @@ unsafe fn draw_page_content(
                 );
                 l.choices(
                     "Window Hover List",
-                    "Show per-window thumbnails/titles on dock icon hover.",
+                    "Show window titles when you hover over a dock icon.",
                     &app.config.window_list,
                     "window_list",
                     &[("multiple", "Multiple Only"), ("always", "Always"), ("off", "Off")],
@@ -2796,16 +2853,17 @@ unsafe fn draw_page_content(
                 );
                 l.text_box_card(
                     "Focused Border Color (#RRGGBB)",
-                    "Press Enter after editing hex color, or pick a swatch below.",
+                    "Enter saves. Clear for the Windows default. Borders ignore alpha.",
                     &app.config.wm_border_color,
-                    "#0891B2",
+                    "Windows default",
                     TextField::WmBorderColor,
                     app,
                 );
 
                 // Quick border swatches
                 l.presets(
-                    72.0,
+                    92.0,
+                    &app.config.wm_border_color,
                     &[
                         ("#0891B2", "Cyan"),
                         ("#2563EB", "Blue"),
@@ -2841,7 +2899,7 @@ unsafe fn draw_page_content(
                 );
                 l.text_box_card(
                     "Custom Surface Tint (#RRGGBB or #RRGGBBAA)",
-                    "Leave empty to use default theme backdrop tint. Press Enter to save.",
+                    "Enter saves. Only Acrylic uses the last two digits for opacity.",
                     &app.config.dock_color,
                     "Empty (Theme default)",
                     TextField::DockColor,
@@ -2849,7 +2907,8 @@ unsafe fn draw_page_content(
                 );
 
                 l.presets(
-                    80.0,
+                    88.0,
+                    &app.config.dock_color,
                     &[
                         ("", "Default"),
                         ("#0F172ACC", "Slate"),
@@ -2862,7 +2921,10 @@ unsafe fn draw_page_content(
                         value,
                     },
                 );
-                l.banner("Clear a custom color to follow the selected theme.", false);
+                l.banner(
+                    "Swatches show the solid color. Clear the tint to follow the theme.",
+                    false,
+                );
             }
             Page::Search => {
                 l.heading(
@@ -2880,6 +2942,7 @@ unsafe fn draw_page_content(
 
                 l.presets(
                     96.0,
+                    &app.config.search_url,
                     &[
                         ("https://www.google.com/search?q={query}", "Google"),
                         ("https://duckduckgo.com/?q={query}", "DuckDuckGo"),
@@ -3380,6 +3443,33 @@ mod tests {
             draft.type_unit(32);
             assert_eq!(draft.pending_change(&config), None);
         }
+    }
+
+    #[test]
+    fn swatches_only_preview_complete_color_drafts() {
+        for field in [TextField::DockColor, TextField::WmBorderColor] {
+            assert_eq!(field.swatch(" #0aBcdeC0 "), Some(0x0abcde));
+            assert_eq!(field.swatch("#000000"), Some(0));
+            assert_eq!(field.swatch("#abcd"), None);
+            assert_eq!(field.swatch(""), None);
+        }
+        assert_eq!(TextField::SearchUrl.swatch("#ffffff"), None);
+        assert_eq!(TextField::ExcludeFolder.swatch("#ffffff"), None);
+    }
+
+    #[test]
+    fn preset_outlines_track_saved_colors_and_exact_urls() {
+        let color = |value| HitAction::ApplyColorSwatch {
+            key: "dock_color",
+            value,
+        };
+        assert_eq!(color("#0F172ACC").preset(" #0f172acc "), (true, Some(0x0f172a)));
+        assert_eq!(color("#0F172ACC").preset("#0F172A"), (false, Some(0x0f172a)));
+        assert_eq!(color("").preset(" "), (true, None));
+        assert_eq!(color("").preset("#1A1A1A"), (false, None));
+        let url = HitAction::ApplySearchPreset("https://example.com/S?q={query}");
+        assert_eq!(url.preset("https://example.com/s?q={query}"), (false, None));
+        assert_eq!(url.preset("https://example.com/S?q={query}"), (true, None));
     }
 
     #[test]

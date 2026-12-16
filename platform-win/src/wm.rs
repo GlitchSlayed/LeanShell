@@ -21,14 +21,7 @@ use windows::core::{BOOL, Error, Result};
 
 /// Parses `#RRGGBB` or `#RRGGBBAA` hex text into a Win32 `COLORREF` (`0x00BBGGRR`).
 pub fn parse_colorref(hex: &str) -> Option<u32> {
-    let hex = hex.trim().strip_prefix('#')?;
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as u32;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as u32;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as u32;
-    Some((b << 16) | (g << 8) | r)
+    leanshell_core::config::HexColor::parse(hex).map(|color| color.bgr())
 }
 
 /// Applies or clears the Windows 11 DWM border color (`DWMWA_BORDER_COLOR`) on `hwnd`.

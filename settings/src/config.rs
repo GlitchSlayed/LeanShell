@@ -190,28 +190,11 @@ pub fn validate_url(value: &str) -> Result<(), String> {
 
 /// Accepts an empty color (the theme's) or `#RRGGBB` / `#RRGGBBAA`.
 pub fn validate_color(value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    match value.strip_prefix('#') {
-        Some(hex) if matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(()),
-        _ => Err("Use a color like #1E3A8A, or #1E3A8AC0 to set its opacity.".into()),
-    }
-}
-
-/// Splits a valid, non-empty color into `0xRRGGBB` and its opacity byte.
-#[allow(dead_code)]
-pub fn color_parts(value: &str) -> Option<(u32, u8)> {
-    validate_color(value).ok()?;
-    let hex = value.trim().strip_prefix('#')?;
-    let rgb = u32::from_str_radix(&hex[..6], 16).ok()?;
-    let alpha = if hex.len() == 8 {
-        u8::from_str_radix(&hex[6..], 16).ok()?
+    if leanshell_core::config::is_valid_color(value) {
+        Ok(())
     } else {
-        0xBF
-    };
-    Some((rgb, alpha))
+        Err("Use #RRGGBB or #RRGGBBAA, or clear the color to reset it.".into())
+    }
 }
 
 pub fn path() -> Result<PathBuf, String> {

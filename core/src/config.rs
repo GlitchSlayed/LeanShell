@@ -192,13 +192,44 @@ fn default_update_check_hours() -> u32 {
     6
 }
 
-/// Returns true if `value` is empty (meaning use theme colors) or a valid `#RRGGBB` / `#RRGGBBAA` hex color.
-pub fn is_valid_color(value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() {
-        return true;
+/// Parsed surface or window color. An omitted alpha is distinct from FF:
+/// the theme chooses the default strength on acrylic surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HexColor {
+    pub rgb: u32,
+    pub alpha: Option<u8>,
+}
+
+impl HexColor {
+    /// Parse #RRGGBB or #RRGGBBAA; empty input means no override.
+    pub fn parse(value: &str) -> Option<Self> {
+        let hex = value.trim().strip_prefix('#')?;
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        Some(if hex.len() == 6 {
+            Self {
+                rgb: value,
+                alpha: None,
+            }
+        } else {
+            Self {
+                rgb: value >> 8,
+                alpha: Some(value as u8),
+            }
+        })
     }
-    matches!(value.strip_prefix('#'), Some(hex) if matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+
+    /// Opaque 0x00BBGGRR, as used by the window manager's border API.
+    pub fn bgr(self) -> u32 {
+        self.rgb.swap_bytes() >> 8
+    }
+}
+
+/// Empty input restores the default rather than indicating an invalid config.
+pub fn is_valid_color(value: &str) -> bool {
+    value.trim().is_empty() || HexColor::parse(value).is_some()
 }
 
 impl Default for Config {
@@ -280,6 +311,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_keep_the_alpha_byte_separate_from_opaque_borders() {
+        assert_eq!(
+            HexColor::parse(" #0abCdE "),
+            Some(HexColor {
+                rgb: 0x0abcde,
+                alpha: None
+            })
+        );
+        for alpha in 0..=u8::MAX {
+            let color = HexColor::parse(&format!("#0891B2{alpha:02x}")).unwrap();
+            assert_eq!(color.rgb, 0x0891B2);
+            assert_eq!(color.alpha, Some(alpha));
+            assert_eq!(color.bgr(), 0x00B29108);
+        }
+    }
+
+    #[test]
+    fn colors_distinguish_cleared_overrides_from_invalid_input() {
+        for value in ["", "  ", "\t\n"] {
+            assert!(is_valid_color(value));
+            assert_eq!(HexColor::parse(value), None);
+        }
+        for value in [
+            "#",
+            "#ABC",
+            "FFFFFF",
+            "#+12345",
+            "#AABBCCD",
+            "#AABBCCDD0",
+            "#éabcd",
+            "#FF00GG80",
+        ] {
+            assert!(!is_valid_color(value));
+            assert_eq!(HexColor::parse(value), None);
+        }
+    }
 
     #[test]
     fn legacy_pins_are_ignored() {

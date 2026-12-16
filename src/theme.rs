@@ -29,21 +29,10 @@ impl Tint {
 
     /// Reads `#RRGGBB` or `#RRGGBBAA`. An empty string means no tint.
     pub fn parse(text: &str) -> Option<Self> {
-        let hex = text.trim().strip_prefix('#')?;
-        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let value = u32::from_str_radix(hex, 16).ok()?;
-        Some(if hex.len() == 6 {
-            Self {
-                rgb: value,
-                alpha: None,
-            }
-        } else {
-            Self {
-                rgb: value >> 8,
-                alpha: Some((value & 0xFF) as f32 / 255.0),
-            }
+        let color = leanshell_core::config::HexColor::parse(text)?;
+        Some(Self {
+            rgb: color.rgb,
+            alpha: color.alpha.map(|byte| f32::from(byte) / 255.0),
         })
     }
 

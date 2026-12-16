@@ -51,6 +51,8 @@ The default dock follows the pointer's display and hides automatically. For a pa
 
 Press **Ctrl+F** in Settings to find a control across all six pages. Try `panel edge`, `dark` or `wm_gap`. Use **↑/↓** and **Enter** to reveal a control without applying it. **Esc** returns to the previous page and scroll position.
 
+**Appearance** previews the RGB color as you type. The outlined preset marks the saved value. Use `#RRGGBB` or `#RRGGBBAA` for a surface tint. Only Acrylic uses the opacity byte. Under **Window Manager**, clear the border color to use the Windows default.
+
 In Settings, **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through pages. **Ctrl+1** through **Ctrl+6** jump to a page in sidebar order. Use **Page Up/Down** or **Home/End** to scroll outside a text field. Use **Tab** or **Shift+Tab** to focus ordinary controls and **Enter** to activate one. **Space** works on toggles and choices. While editing, **Enter** applies the text and **Esc** discards the draft. System actions such as shell registration are deliberately outside the tab order.
 
 - **File search** can use a running Everything instance or the Windows Search index. A shallow scan of common profile folders provides limited fallback coverage. This is not a full-drive index.
