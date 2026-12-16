@@ -18,7 +18,7 @@ use windows::core::{Error, Result, w};
 
 use crate::editor::Editor;
 use crate::render::{Frame, Renderer, SurfaceFrame, layout};
-use crate::search::{Action, Kind, ResultItem};
+use crate::search::{Action, ResultItem};
 use crate::surface::{Input, Widget, calendar_key, nav};
 use crate::theme::Palette;
 use crate::util::utf16_offset;
@@ -209,8 +209,7 @@ impl Preview {
         self.results.clear();
         // At most six inert rows, rebuilt only when the example query changes.
         for row in self.catalogue.rows(self.editor.text()) {
-            let kind = if row.calculation { Kind::Calc } else { Kind::App };
-            let mut item = ResultItem::new(kind, row.title, row.subtitle, Action::None).verb("Theme");
+            let mut item = ResultItem::new(row.kind, row.title, row.subtitle, Action::None).verb("Theme");
             item.highlights = row.highlights;
             self.results.push(item);
         }
@@ -222,7 +221,7 @@ impl Preview {
                 (Some(calendar.frame()), "Calendar", "Sample date · F2 returns to search")
             }
             Some(Sample::Mixer(mixer)) => (Some(mixer.frame()), "Sample mixer", "← → level · Enter mute · F3 back"),
-            None => (None, "Preview", "Try vsc, café or 2+2"),
+            None => (None, "Preview", "Try vsc, ?report, café or 2+2"),
         };
         let showing_sample = surface.is_some();
         let text = if showing_sample { "" } else { self.editor.text() };

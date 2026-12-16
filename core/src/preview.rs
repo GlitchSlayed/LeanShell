@@ -3,7 +3,8 @@
 
 use std::ffi::OsStr;
 
-use crate::search::Kind;
+use crate::file_search::{self, FileRequest};
+use crate::search::{FileScope, Kind, NameMatcher};
 use crate::{AppEntry, Config, History, Searcher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,16 @@ const SAMPLES: [(&str, &str); ROWS] = [
     ("Paint", "mspaint"),
 ];
 
+// Names only. No profile, index, icon provider or executable is consulted.
+const FILES: [(&str, bool); ROWS] = [
+    ("Report notes.txt", false),
+    ("Quarterly report.xlsx", false),
+    ("Report.pdf", false),
+    ("Report drafts", true),
+    ("Café design.svg", false),
+    ("Report.archive", false),
+];
+
 /// A mixer sample contains only the values needed to draw it. In particular,
 /// there is no audio endpoint, process ID or command to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,22 +97,32 @@ pub struct Row {
     pub title: String,
     pub subtitle: &'static str,
     pub highlights: Vec<(u32, u32)>,
-    pub calculation: bool,
+    pub kind: Kind,
 }
 
 impl Row {
+    fn empty() -> Self {
+        Self {
+            title: "No sample matches".into(),
+            subtitle: "Try vsc, ?report or 2+2 · Samples only",
+            highlights: Vec::new(),
+            kind: Kind::App,
+        }
+    }
+
     fn example(title: String, highlights: Vec<(u32, u32)>) -> Self {
         Self {
             title,
             subtitle: "Sample app · Nothing will launch",
             highlights,
-            calculation: false,
+            kind: Kind::App,
         }
     }
 }
 
 pub struct Catalogue {
     searcher: Searcher,
+    files: Option<NameMatcher>,
     apps: Vec<AppEntry>,
     history: History,
     config: Config,
@@ -111,6 +132,7 @@ impl Default for Catalogue {
     fn default() -> Self {
         Self {
             searcher: Searcher::new(),
+            files: None,
             apps: SAMPLES
                 .iter()
                 .map(|&(name, alias)| AppEntry {
@@ -127,7 +149,43 @@ impl Default for Catalogue {
 }
 
 impl Catalogue {
+    fn sample_files(&mut self, query: &str) -> Vec<Row> {
+        let rows = FILES
+            .into_iter()
+            .map(|(name, is_folder)| file_search::Row {
+                // The pure ranker uses this for scoring and icon keys. It is
+                // never returned to the preview window, even as an inert path.
+                path: name.into(),
+                name: name.into(),
+                is_folder,
+            })
+            .collect();
+        let request = FileRequest {
+            query: query.into(),
+            limit: ROWS,
+            exclude: Default::default(),
+            everything: false,
+        };
+        file_search::rank_profile(rows, &request, "", self.files.get_or_insert_with(NameMatcher::new))
+            .into_iter()
+            .map(|hit| Row {
+                title: hit.name,
+                subtitle: if hit.is_folder {
+                    "Sample folder · Nothing will open"
+                } else {
+                    "Sample file · Nothing will open"
+                },
+                highlights: hit.highlights,
+                kind: if hit.is_folder { Kind::Folder } else { Kind::File },
+            })
+            .collect()
+    }
+
     pub fn rows(&mut self, query: &str) -> Vec<Row> {
+        if let FileScope::Only(term) = FileScope::of(query, &[]) {
+            let rows = self.sample_files(term);
+            return if rows.is_empty() { vec![Row::empty()] } else { rows };
+        }
         if query.trim().is_empty() {
             return self
                 .apps
@@ -145,19 +203,14 @@ impl Catalogue {
                     title: item.title,
                     subtitle: "Local calculation · Clipboard unchanged",
                     highlights: Vec::new(),
-                    calculation: true,
+                    kind: Kind::Calc,
                 }),
                 _ => None,
             })
             .take(ROWS)
             .collect();
         if rows.is_empty() {
-            rows.push(Row {
-                title: "No sample matches".into(),
-                subtitle: "Try vsc, café or 2+2 · Files, commands and web search are off",
-                highlights: Vec::new(),
-                calculation: false,
-            });
+            rows.push(Row::empty());
         }
         rows
     }
@@ -245,8 +298,27 @@ mod tests {
         assert_eq!(catalogue.rows("café")[0].title, "Café Notes");
         let rows = catalogue.rows("2+2");
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].calculation);
+        assert_eq!(rows[0].kind, Kind::Calc);
         assert_eq!(rows[0].title, "4");
+    }
+
+    #[test]
+    fn a_file_only_query_has_only_known_display_labels() {
+        let mut catalogue = Catalogue::default();
+        assert!(catalogue.files.is_none());
+        let files = catalogue.rows(" ? REPORT ");
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[0].title, "Report.pdf");
+        assert_eq!(files[0].highlights, [(0, 6)]);
+        for row in files {
+            assert!(FILES.contains(&(row.title.as_str(), row.kind == Kind::Folder)));
+            assert!(matches!(row.kind, Kind::File | Kind::Folder));
+            assert!(!row.highlights.is_empty());
+        }
+        assert_eq!(catalogue.rows("?café")[0].title, "Café design.svg");
+        assert_eq!(catalogue.rows("café")[0].title, "Café Notes");
+        assert_eq!(catalogue.rows("2+2")[0].title, "4");
+        assert_eq!(catalogue.rows("vsc")[0].kind, Kind::App);
     }
 
     #[test]
@@ -256,7 +328,7 @@ mod tests {
             let rows = catalogue.rows(query);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].title, "No sample matches");
-            assert!(!rows[0].calculation);
+            assert_eq!(rows[0].kind, Kind::App);
         }
     }
 }
