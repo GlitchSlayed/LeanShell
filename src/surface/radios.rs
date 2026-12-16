@@ -456,8 +456,8 @@ impl Panel {
                 format!("radio:{}", widget.label)
             };
         }
-        let filter = filter.trim().to_lowercase();
-        widgets.retain(|w| filter.is_empty() || w.label.to_lowercase().contains(&filter) || w.id == "radio:power");
+        let filter = leanshell_core::command::matching::TextFilter::new(filter);
+        widgets.retain(|w| w.id == "radio:power" || filter.occurs_in(&w.label));
         widgets
     }
 }

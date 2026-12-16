@@ -8,6 +8,7 @@ pub mod radios;
 use std::path::PathBuf;
 
 use leanshell_core::calendar::{Cursor, Date, View};
+use leanshell_core::command::matching::TextFilter;
 use leanshell_core::command::refresh::Sources;
 use serde::Deserialize;
 
@@ -242,8 +243,8 @@ impl Widget {
         }
     }
 
-    fn matches(&self, filter: &str) -> bool {
-        filter.is_empty() || self.label.to_lowercase().contains(filter) || self.detail.to_lowercase().contains(filter)
+    fn matches(&self, filter: &TextFilter<'_>) -> bool {
+        filter.occurs_in(&self.label) || filter.occurs_in(&self.detail)
     }
 }
 
@@ -342,8 +343,8 @@ impl Library {
 
     /// Rows for surfaces whose title or keywords start with the query's words.
     pub fn search(&self, query: &str) -> Vec<ResultItem> {
-        let query = query.trim().to_lowercase();
-        if query.chars().count() < MIN_QUERY {
+        let query = TextFilter::new(query);
+        if !query.has_chars(MIN_QUERY) {
             return Vec::new();
         }
         self.specs
@@ -352,7 +353,7 @@ impl Library {
             .filter(|(_, spec)| {
                 std::iter::once(&spec.title)
                     .chain(&spec.keywords)
-                    .any(|keyword| keyword.to_lowercase().starts_with(&query))
+                    .any(|keyword| query.prefix_of(keyword))
             })
             .map(|(index, spec)| {
                 // Says it is LeanShell's own panel, since a Settings page often has the same title.
@@ -408,7 +409,7 @@ pub const GLYPH: &str = "\u{E80A}";
 
 /// The surface's widgets for the current state, keeping those that match `filter`.
 pub fn resolve(spec: &Spec, state: &State, filter: &str, calendar: Cursor) -> Vec<Widget> {
-    let filter = filter.trim().to_lowercase();
+    let filter = TextFilter::new(filter);
     spec.parts
         .iter()
         .enumerate()

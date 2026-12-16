@@ -109,7 +109,7 @@ pub fn model(devices: Vec<Device>) -> Vec<Device> {
     devices.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| leanshell_core::command::matching::compare_labels(&a.name, &b.name))
     });
     devices
 }

@@ -180,7 +180,7 @@ pub fn sorted(list: Vec<Network>) -> Vec<Network> {
         b.connected
             .cmp(&a.connected)
             .then(b.signal.cmp(&a.signal))
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| leanshell_core::command::matching::compare_labels(&a.name, &b.name))
     });
     list
 }

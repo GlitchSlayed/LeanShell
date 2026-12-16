@@ -204,23 +204,16 @@ pub fn zones() -> &'static [Zone] {
 
 /// Zones with a city that starts with `query`, and that city's name.
 pub fn find(query: &str) -> Vec<(&'static Zone, &'static str)> {
+    // Do not initialize the Windows zone table for an empty or one-byte
+    // prefix. A single non-ASCII character can expand on lowercasing.
+    if query.trim().len() < 2 {
+        return Vec::new();
+    }
     find_in(zones(), query)
 }
 
 fn find_in<'a>(zones: &'a [Zone], query: &str) -> Vec<(&'a Zone, &'a str)> {
-    let query = query.trim().to_lowercase();
-    if query.chars().count() < 2 {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    for zone in zones {
-        if let Some(city) = zone.cities.iter().find(|city| city.to_lowercase().starts_with(&query)) {
-            found.push((zone, city.as_str()));
-        }
-    }
-    found.sort_by_key(|(_, city)| city.len());
-    found.truncate(3);
-    found
+    leanshell_core::command::matching::city_matches(zones, query, |zone| &zone.cities)
 }
 
 /// Keep localized spellings first when a prefix matches both languages.

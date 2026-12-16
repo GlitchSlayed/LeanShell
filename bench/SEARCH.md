@@ -78,3 +78,19 @@ The fixture compared complete ordered command rows for 20,862 cases per channel,
 | `vol 43` | 28,000 | 5,000 |
 
 For `hi`, the previous path asked about hibernation every time even though power commands need three characters. The new path made no capability calls. These counts cover only command suggestions, not app ranking, file search, drawing, Windows API costs or user-visible latency. Run `cargo test --locked -p leanshell-core command::matching` for the portable routing and tokenization checks.
+
+## Panel, city and device filters
+
+Against [the previous build](https://github.com/GlitchSlayed/LeanShell/commit/ac9dc31b9ef1cc1229e31ad59c4d5068ba8445c4), an optimized Linux x86-64 harness with Rust 1.99.1 counted Rust allocations and reallocations in the match or sort call only. Input construction, Windows APIs and drawing were excluded. These are **not** elapsed times, peak memory or desktop benchmarks.
+
+| Input | Before | After |
+| --- | ---: | ---: |
+| 11 city prefixes over 144 bundled zones (229 aliases) | 2,507 | 10 |
+| Sort and combine 64 synthetic Wi-Fi entries | 767 | 5 |
+| Sort and combine 64 synthetic Bluetooth entries | 1,026 | 6 |
+
+The city fixture used the [bundled English names](../src/commands/time/english_cities.rs), no localized Windows data, and the prefixes `sa an ma new to lo de ba ber in undefined`. Both versions returned the same 24 ordered rows across the 11 queries. The comparison also checked 13,093 inputs with localized names, mixed case and missed prefixes, plus 4,000 generated device lists. When sorting, connection status and Wi-Fi signal still come first. When filtering time zones, the first matching local name still wins over an English alias; equal-length names keep zone order.
+
+For the device allocation rows, generate entries for `i = 0..64` in that order. Set `k = ((i * 131) ^ (19 * 7919)) % 64`, where `^` denotes XOR. Use `Access point {k:04}`, connected when `(k + 19) % 37 == 0`. Wi-Fi signal is absent for `(k + 19) % 13 == 0`, otherwise `(k + 57) % 101`. Use distinct Bluetooth IDs and no shared containers. Count allocator calls inside [sorted](../src/commands/wifi.rs) and [model](../src/commands/bluetooth.rs), not while building the input. Allocation patterns can vary by toolchain.
+
+Run `cargo test --locked -p leanshell-core command::matching` for Unicode, long filters, alias priority and tie cases. In Windows, check a localized city, a saved Wi-Fi entry with no signal and two Bluetooth devices with the same display name. No connection or pairing is needed.

@@ -104,6 +104,80 @@ fn starts_with(text: &str, prefix: &str) -> bool {
     text.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
 }
 
+/// One query shared by a panel or city list. Do not lowercase every ASCII
+/// candidate into a temporary String on every keystroke. Non-ASCII labels
+/// still use full-string rules, including context-dependent final sigma.
+pub struct TextFilter<'a>(Cow<'a, str>);
+
+impl<'a> TextFilter<'a> {
+    pub fn new(input: &'a str) -> Self {
+        Self(command_query(input))
+    }
+
+    pub fn has_chars(&self, count: usize) -> bool {
+        count == 0 || self.0.chars().nth(count - 1).is_some()
+    }
+
+    pub fn prefix_of(&self, label: &str) -> bool {
+        let needle = self.0.as_ref();
+        if let Some(head) = label.get(..needle.len())
+            && head.is_ascii()
+        {
+            return head.eq_ignore_ascii_case(needle);
+        }
+        !label.is_ascii() && label.to_lowercase().starts_with(needle)
+    }
+
+    pub fn occurs_in(&self, label: &str) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        if !label.is_ascii() {
+            return label.to_lowercase().contains(self.0.as_ref());
+        }
+        let bytes = self.0.as_bytes();
+        if bytes.len() > label.len() {
+            return false;
+        }
+        // Bound the work per window for long pasted queries and custom
+        // panel descriptions; fall back to the standard substring search.
+        if bytes.len() > 32 {
+            return label.to_ascii_lowercase().contains(self.0.as_ref());
+        }
+        label
+            .as_bytes()
+            .windows(bytes.len())
+            .any(|head| head.eq_ignore_ascii_case(bytes))
+    }
+}
+
+/// Stable sorting callers compare priority and signal before display names.
+pub fn compare_labels(a: &str, b: &str) -> std::cmp::Ordering {
+    let lower = |b: u8| b.to_ascii_lowercase();
+    folded(a).bytes().map(lower).cmp(folded(b).bytes().map(lower))
+}
+
+/// Select one matching name per zone, taking localized aliases first. Keep
+/// just the shortest three names by UTF-8 length, ties in original zone order.
+pub fn city_matches<'a, Z>(zones: &'a [Z], query: &str, aliases: impl Fn(&Z) -> &[String]) -> Vec<(&'a Z, &'a str)> {
+    let query = TextFilter::new(query);
+    if !query.has_chars(2) {
+        return Vec::new();
+    }
+    let mut best: [Option<(&Z, &str)>; 3] = [None; 3];
+    for zone in zones {
+        if let Some(city) = aliases(zone).iter().find(|name| query.prefix_of(name))
+            && let Some(place) = best
+                .iter()
+                .position(|slot| slot.is_none_or(|(_, name)| city.len() < name.len()))
+        {
+            best[place..].rotate_right(1);
+            best[place] = Some((zone, city));
+        }
+    }
+    best.into_iter().flatten().collect()
+}
+
 /// Return at most three pages, ranking title prefixes before other matches,
 /// then breaking ties by title and link. Page keywords are lowercase.
 pub fn settings_pages<'a>(query: &str, pages: &[(&'a str, &str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -136,6 +210,87 @@ pub fn settings_pages<'a>(query: &str, pages: &[(&'a str, &str, &'a str)]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_filters_and_ordering_agree_with_whole_lowercase_strings() {
+        let labels = [
+            "",
+            "A",
+            "Settings",
+            "SettiNGS",
+            " BATTERY ",
+            "Wi-Fi",
+            "Σ",
+            "ΟΣ",
+            "ΟΣΑ",
+            "ος",
+            "οσ",
+            "Kelvin",
+            "kelvin",
+            "İzmir",
+            "i\u{307}z",
+            "San José",
+            "Jose",
+            "🎧 Montréal",
+            "東京",
+        ];
+        for input in labels {
+            let query = TextFilter::new(input);
+            let needle = input.trim().to_lowercase();
+            for n in 0..=4 {
+                assert_eq!(query.has_chars(n), needle.chars().count() >= n);
+            }
+            for label in labels {
+                let lower = label.to_lowercase();
+                assert_eq!(
+                    query.prefix_of(label),
+                    lower.starts_with(&needle),
+                    "{input:?} against {label:?}"
+                );
+                assert_eq!(
+                    query.occurs_in(label),
+                    lower.contains(&needle),
+                    "{input:?} in {label:?}"
+                );
+                assert_eq!(compare_labels(input, label), input.to_lowercase().cmp(&lower));
+            }
+        }
+    }
+
+    #[test]
+    fn long_filters_keep_substring_matching_across_the_fast_path_limit() {
+        let label = format!("{}Bé", "A".repeat(4096));
+        for bytes in [1, 31, 32, 33, 4095, 4096, 4097, 8192] {
+            let input = format!("{}b", "a".repeat(bytes - 1));
+            let filter = TextFilter::new(&input);
+            for text in [&label[..4097], &label] {
+                assert_eq!(filter.occurs_in(text), text.to_lowercase().contains(&input));
+            }
+        }
+    }
+
+    #[test]
+    fn city_results_keep_local_spelling_and_ties_at_the_cutoff() {
+        let zones = [
+            vec!["Rome (local)", "Rome"],
+            vec!["Roan"],
+            vec!["Roma"],
+            vec!["Rosa"],
+            vec!["Rose"],
+            vec!["Rot"],
+            vec!["Rome"],
+        ]
+        .map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        let names = |query: &str| {
+            city_matches(&zones, query, Vec::as_slice)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("  Ro "), ["Rot", "Roan", "Roma"]);
+        assert_eq!(names("rome"), ["Rome", "Rome (local)"]);
+        assert!(names(" r ").is_empty());
+    }
 
     #[test]
     fn command_parsing_borrows_short_queries_without_losing_long_names() {
