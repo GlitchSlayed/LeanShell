@@ -32,6 +32,12 @@ The [app indexer](../src/indexer.rs) accepts zero fetched items as normal comple
 
 In a synthetic 1,024-app rescan with every icon cached, the [previous sort and snapshot preparation](https://github.com/GlitchSlayed/LeanShell/commit/5a999725f36ad77a0affb95c077fccb8001deabc) used 28,874 allocation/reallocation calls. The [new code](../core/src/catalogue.rs) used 1,025 and produced the same ordered catalogue. These are medians of 12 alternating Linux runs, excluding input construction, OS enumeration, icon extraction and display. The fixture permutes names as `(557 * index + 23) % 1024`, with two aliases and one path per app. Run `cargo test --locked -p leanshell-core catalogue::tests` for stable ordering, source lifetimes, retries and removals.
 
+### Dock updates
+
+The launcher and dock share one immutable app list. An app or audio icon batch updates only missing fallback pixels; it does not replace higher-resolution dock artwork. A changed image can [invalidate the visible dock](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-invalidaterect) without re-enumerating windows. A retired app also retires its pending artwork requests so an old reply cannot overwrite a replacement with the same ID.
+
+With 1,024 synthetic apps and one independently delivered 32-icon batch at a time, a fake dock counted [33 refresh calls before](https://github.com/GlitchSlayed/LeanShell/commit/ec599f36ed03e5b15d626563c13d25cd1cc5801f) and one now. Starting with one executable icon and 400 unrelated file-search icons in the launcher, the dock held 1,025 keys rather than 1,425. These count callbacks and map keys, **not** Windows repaints, physical memory or frame times. In Windows, check a visible panel, hidden dock and integrated launcher; change monitor scaling while icons arrive, then reopen a replaced app and check that old artwork does not return.
+
 ### Executable icon caching
 
 The [command icon cache](../core/src/icons.rs) shares one key between a program's windows and audio sessions. A failed lookup is retried on the next requested snapshot, not on every row or an idle timer. Once neither source lists the program, discard both its pixels and the corresponding Direct2D bitmap. Reopening it permits a fresh icon.

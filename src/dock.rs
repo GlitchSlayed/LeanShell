@@ -160,7 +160,7 @@ struct State {
     display_mode: DisplayMode,
     panel_edge: PanelEdge,
     panel_align: PanelAlign,
-    apps: Vec<AppEntry>,
+    apps: Arc<[AppEntry]>,
     icons: HashMap<String, Arc<IconPixels>>,
     artwork: artwork::Artwork,
     items: Vec<Item>,
@@ -301,7 +301,7 @@ impl Dock {
             display_mode: DisplayMode::Dock,
             panel_edge: PanelEdge::Bottom,
             panel_align: PanelAlign::Center,
-            apps: Vec::new(),
+            apps: Arc::default(),
             icons: HashMap::new(),
             artwork: artwork::Artwork::default(),
             items: Vec::new(),
@@ -660,14 +660,37 @@ impl Dock {
         }
     }
 
-    /// Call after index or icon batches.
-    pub fn set_apps(&mut self, apps: &[AppEntry], icons: &HashMap<String, Arc<IconPixels>>) {
+    /// A catalogue change can affect window grouping. An icon batch cannot.
+    pub fn set_apps(&mut self, apps: &Arc<[AppEntry]>, icons: &HashMap<String, Arc<IconPixels>>) {
         let mut s = self.state.borrow_mut();
-        s.apps = apps.to_vec();
-        for (id, pixels) in icons {
-            s.icons.entry(id.clone()).or_insert_with(|| pixels.clone());
-        }
+        s.apps = Arc::clone(apps);
+        let apps = apps.iter().filter_map(|app| icons.get_key_value(&app.id));
+        let programs = icons.iter().filter(|(id, _)| id.starts_with("exe:"));
+        leanshell_core::icons::update_fallbacks(&mut s.icons, apps.chain(programs), &[]);
         s.refresh();
+    }
+
+    /// Update just the fallback pixels. Don't enumerate windows or reposition
+    /// the dock when an app or audio-session icon arrives.
+    pub fn update_icons(&mut self, loaded: &[(String, Arc<IconPixels>)], retired: &[String]) {
+        if loaded.is_empty() && retired.is_empty() {
+            return;
+        }
+        let mut s = self.state.borrow_mut();
+        s.artwork.retire(retired);
+        let incoming = loaded.iter().map(|(id, pixels)| (id, pixels));
+        if leanshell_core::icons::update_fallbacks(&mut s.icons, incoming, retired)
+            && s.visible
+            && !s.suspended
+            && !s.fullscreen
+            && (s.revealed || s.slide.is_some())
+            && !s.hwnd.is_invalid()
+        {
+            // SAFETY: This is the live dock window and the rectangle is the full client area.
+            unsafe {
+                let _ = InvalidateRect(Some(s.hwnd), None, false);
+            }
+        }
     }
 
     pub fn reload_pins(&mut self) {

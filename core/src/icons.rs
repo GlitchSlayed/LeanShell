@@ -72,9 +72,41 @@ impl ExecutableIcons {
     }
 }
 
+/// Seed missing dock icons without overwriting artwork loaded at the dock's
+/// own scale. Retired IDs must drop first in case a replacement follows.
+pub fn update_fallbacks<'a, T: Clone + 'a>(
+    cache: &mut HashMap<String, T>,
+    incoming: impl IntoIterator<Item = (&'a String, &'a T)>,
+    retired: &[String],
+) -> bool {
+    let mut changed = false;
+    for id in retired {
+        changed |= cache.remove(id).is_some();
+    }
+    for (id, pixels) in incoming {
+        if !cache.contains_key(id) {
+            cache.insert(id.clone(), pixels.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_fallbacks_preserve_scaled_artwork_until_retired() {
+        let mut cache = HashMap::from([("editor".to_owned(), 64)]);
+        let batch = HashMap::from([("editor".to_owned(), 32), ("browser".to_owned(), 32)]);
+        assert!(update_fallbacks(&mut cache, &batch, &[]));
+        assert_eq!(cache["editor"], 64);
+        assert_eq!(cache["browser"], 32);
+        assert!(!update_fallbacks(&mut cache, &batch, &["gone".into()]));
+        assert!(update_fallbacks(&mut cache, &batch, &["editor".into()]));
+        assert_eq!(cache["editor"], 32);
+    }
 
     #[test]
     fn keys_match_legacy_case_rules_for_windows_and_sessions() {

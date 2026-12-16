@@ -1754,7 +1754,9 @@ impl Launcher {
                 let result = launch::app(id, path.as_deref(), admin || *as_admin);
                 if result.is_ok() {
                     self.history.record(id);
-                    self.update_dock_apps();
+                    if let Some(dock) = &mut self.dock {
+                        dock.refresh();
+                    }
                 }
                 result
             }
@@ -2029,6 +2031,9 @@ impl Launcher {
                     }
                     changed |= !icons.loaded.is_empty() || !icons.retired.is_empty() || self.command_state != *state;
                     self.command_state = *state;
+                    if let Some(dock) = &mut self.dock {
+                        dock.update_icons(&icons.loaded, &icons.retired);
+                    }
                     for key in icons.retired {
                         self.icons.remove(&key);
                         self.renderer.remove_icon(&key);
@@ -2072,6 +2077,9 @@ impl Launcher {
             match event {
                 IndexEvent::Apps(snapshot) => {
                     self.apps = snapshot.entries;
+                    if let Some(dock) = &mut self.dock {
+                        dock.update_icons(&[], &snapshot.retired);
+                    }
                     for id in snapshot.retired {
                         self.icons.remove(&id);
                         self.renderer.remove_icon(&id);
@@ -2079,12 +2087,15 @@ impl Launcher {
                     apps_changed = true;
                 }
                 IndexEvent::Icons(icons) => {
+                    if !apps_changed && let Some(dock) = &mut self.dock {
+                        dock.update_icons(&icons, &[]);
+                    }
                     self.icons.extend(icons);
                     icons_changed = true;
                 }
             }
         }
-        if apps_changed || icons_changed {
+        if apps_changed {
             self.update_dock_apps();
         }
         if apps_changed && self.visible {
