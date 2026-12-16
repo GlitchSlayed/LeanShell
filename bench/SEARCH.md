@@ -94,3 +94,16 @@ The city fixture used the [bundled English names](../src/commands/time/english_c
 For the device allocation rows, generate entries for `i = 0..64` in that order. Set `k = ((i * 131) ^ (19 * 7919)) % 64`, where `^` denotes XOR. Use `Access point {k:04}`, connected when `(k + 19) % 37 == 0`. Wi-Fi signal is absent for `(k + 19) % 13 == 0`, otherwise `(k + 57) % 101`. Use distinct Bluetooth IDs and no shared containers. Count allocator calls inside [sorted](../src/commands/wifi.rs) and [model](../src/commands/bluetooth.rs), not while building the input. Allocation patterns can vary by toolchain.
 
 Run `cargo test --locked -p leanshell-core command::matching` for Unicode, long filters, alias priority and tie cases. In Windows, check a localized city, a saved Wi-Fi entry with no signal and two Bluetooth devices with the same display name. No connection or pairing is needed.
+
+## File icon residency
+
+The [file worker](../src/files.rs) now budgets 512 [icon keys](../core/src/icons/files.rs) across file types and individual paths. It protects the current page and retires the least recently used page’s remaining keys on demand. The launcher drops just those pixels and bitmaps. Row text still arrives before icon lookup. A type that has aged out may need another lookup later.
+
+A Linux x86-64 harness on Rust 1.99.1 exercised the worker’s send path and the launcher’s result handler against [the previous version](https://github.com/GlitchSlayed/LeanShell/commit/86b5cd97f17d778aec9c61ba5c7b054f767a1238). It used 360 pages of 29 new icons plus one shared type per page, then simulated hiding the launcher. Both runs made 10,441 fake icon lookups per case. These are **counts**, not a measurement of Windows memory, speed or GPU usage. The table samples the UI cache after draining each page, not in-flight messages.
+
+| Synthetic keys | Largest page-end cache, before → after | File keys after hiding, before → after | Unrelated app bitmaps kept out of 257, before → after |
+| --- | ---: | ---: | ---: |
+| Per-shortcut paths | 10,441 → 494 | 1 → 494 | 0 → 257 |
+| Distinct extensions | 10,441 → 494 | 10,441 → 494 | 257 → 257 |
+
+The same harness cancelled 1,200 batches during lookup and reused the last delivered key without a second read. Run `cargo test --locked -p leanshell-core icons::files` for portable mixed-page pressure, retry, cancellation and rollover tests. Native icon production and display still need Windows verification.

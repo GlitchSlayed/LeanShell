@@ -12,14 +12,13 @@ mod everything;
 #[path = "files/fallback.rs"]
 mod fallback;
 
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 pub use leanshell_core::FileHit;
 use leanshell_core::file_search::{CANDIDATES, Row, SearchTicket, rank};
+use leanshell_core::icons::{IconDelta, files::FileIcons};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Search::*;
@@ -46,12 +45,13 @@ const REOPEN_AFTER: Duration = Duration::from_secs(30);
 /// The worker sends each query's results, then a message with any icons it
 /// had to load. Icon loading takes longer than the query. An index query can
 /// send its results twice: the hits of its first pass, then all hits.
-pub struct FileResults {
-    pub request: Arc<SearchTicket>,
-    /// `None` in the message that carries only icons.
-    pub hits: Option<Vec<FileHit>>,
-    /// Icons the UI has not received before, by icon key.
-    pub icons: Vec<(String, Arc<IconPixels>)>,
+pub enum FileResults {
+    Hits {
+        request: Arc<SearchTicket>,
+        hits: Vec<FileHit>,
+    },
+    // Independent of the query ticket: the UI applies every cache delta in order.
+    Icons(IconDelta<Arc<IconPixels>>),
 }
 
 type Request = Arc<SearchTicket>;
@@ -68,13 +68,6 @@ struct Stop;
 
 pub struct FileSearch {
     messages: Sender<Message>,
-    forget: Arc<AtomicBool>,
-}
-
-/// Icons cached for one file (programs, shortcuts), not for a whole file type.
-pub fn is_per_file_icon(key: &str) -> bool {
-    key.strip_prefix("file:")
-        .is_some_and(|rest| !rest.starts_with('.') && rest != "<folder>")
 }
 
 impl FileSearch {
@@ -82,8 +75,6 @@ impl FileSearch {
     pub fn spawn(hwnd: HWND, notify_msg: u32, results: Sender<FileResults>, icon_size: i32) -> FileSearch {
         let (messages, rx) = channel();
         let replies = messages.clone();
-        let forget = Arc::new(AtomicBool::new(false));
-        let worker_forget = forget.clone();
         let hwnd = hwnd.0 as isize;
         let spawned = std::thread::Builder::new().name("file search".into()).spawn(move || {
             let notify = move || unsafe {
@@ -93,8 +84,7 @@ impl FileSearch {
                 results,
                 notify,
                 icon_size,
-                icons_sent: HashSet::new(),
-                forget: worker_forget,
+                icons: FileIcons::default(),
                 apartment: leanshell_platform_win::ComApartment::sta().ok(),
             };
             worker(rx, replies, output);
@@ -102,12 +92,7 @@ impl FileSearch {
         if let Err(e) = spawned {
             eprintln!("Warning: could not start file search thread: {e}");
         }
-        FileSearch { messages, forget }
-    }
-
-    /// The UI dropped its per-file icons: send them again when they're needed.
-    pub fn forget_file_icons(&self) {
-        self.forget.store(true, Ordering::Release);
+        FileSearch { messages }
     }
 
     /// False if the worker could not start or has already stopped.
@@ -371,8 +356,7 @@ struct Output<F: Fn()> {
     results: Sender<FileResults>,
     notify: F,
     icon_size: i32,
-    icons_sent: HashSet<String>,
-    forget: Arc<AtomicBool>,
+    icons: FileIcons,
     apartment: Option<leanshell_platform_win::ComApartment>,
 }
 
@@ -383,51 +367,34 @@ impl<F: Fn()> Output<F> {
         if request.cancelled() {
             return true;
         }
-        if self.forget.swap(false, Ordering::AcqRel) {
-            self.icons_sent.retain(|key| !is_per_file_icon(key));
-        }
-        let missing: Vec<(String, String)> = if self.apartment.is_some() {
-            hits.iter()
-                .filter(|hit| !self.icons_sent.contains(&hit.icon_key))
-                .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let sent = self.results.send(FileResults {
-            request: Arc::clone(request),
-            hits: Some(hits),
-            icons: Vec::new(),
-        });
-        if sent.is_err() {
+        let pending = self.apartment.is_some().then(|| self.icons.plan(&hits));
+        if self
+            .results
+            .send(FileResults::Hits {
+                request: Arc::clone(request),
+                hits,
+            })
+            .is_err()
+        {
             return false;
         }
         (self.notify)();
 
-        let mut icons = Vec::new();
-        for (key, path) in missing {
-            if request.cancelled() {
-                // Still deliver already-loaded icons: the cache records them as sent.
-                break;
+        if let Some(pending) = pending {
+            let icons = pending.resolve(
+                || request.cancelled(),
+                |path| {
+                    // SAFETY: this worker holds its STA apartment for the full
+                    // lookup. No shell or COM object crosses the channel.
+                    unsafe { load_icon(path, self.icon_size) }.map(Arc::new)
+                },
+            );
+            if !icons.loaded.is_empty() || !icons.retired.is_empty() {
+                if self.results.send(FileResults::Icons(icons)).is_err() {
+                    return false;
+                }
+                (self.notify)();
             }
-            if self.icons_sent.contains(&key) {
-                continue;
-            }
-            if let Some(pixels) = unsafe { load_icon(&path, self.icon_size) } {
-                self.icons_sent.insert(key.clone());
-                icons.push((key, Arc::new(pixels)));
-            }
-        }
-        if !icons.is_empty() {
-            let sent = self.results.send(FileResults {
-                request: Arc::clone(request),
-                hits: None,
-                icons,
-            });
-            if sent.is_err() {
-                return false;
-            }
-            (self.notify)();
         }
         true
     }
@@ -797,14 +764,6 @@ mod tests {
         ] {
             assert_eq!(item_url_to_path(url), None, "{url:?}");
         }
-    }
-
-    #[test]
-    fn per_file_icons_are_programs_and_shortcuts_not_types() {
-        assert!(is_per_file_icon(r"file:c:\tools\app.exe"));
-        assert!(!is_per_file_icon("file:.pdf"));
-        assert!(!is_per_file_icon("file:<folder>"));
-        assert!(!is_per_file_icon("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
     }
 
     #[test]

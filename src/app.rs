@@ -28,7 +28,7 @@ use crate::config::{self, Config, DisplayMode, PanelEdge, Position, Theme};
 use crate::dock::space::DockSpace;
 use crate::dock::{self, Dock};
 use crate::drag::{self, Payload};
-use crate::files::{self, FileResults, FileSearch};
+use crate::files::{FileResults, FileSearch};
 use crate::history::History;
 use crate::indexer::{IconPixels, IndexEvent, Indexer};
 use crate::messages::{
@@ -1258,21 +1258,6 @@ impl Launcher {
         self.paint();
     }
 
-    /// File icons are cached per program or shortcut, so a long session of
-    /// searches keeps adding them. Past a limit, drop them while hidden; the
-    /// next search loads the ones it shows again.
-    fn trim_file_icons(&mut self) {
-        const MAX_PER_FILE_ICONS: usize = 512;
-        if self.icons.keys().filter(|key| files::is_per_file_icon(key)).count() <= MAX_PER_FILE_ICONS {
-            return;
-        }
-        self.icons.retain(|key, _| !files::is_per_file_icon(key));
-        self.renderer.clear_icons();
-        self.file_search.forget_file_icons();
-        // Search again on the next open, so the shown files get their icons back.
-        self.file_query.clear();
-    }
-
     fn hide(&mut self) {
         // Hiding mid-press: the button-up may never come, so give the mouse back.
         if self.drag_press.take().is_some() | self.slider_drag.take().is_some() {
@@ -1285,7 +1270,6 @@ impl Launcher {
             return;
         }
         let opacity = self.morph_opacity();
-        self.trim_file_icons();
         self.commands.cancel_list();
         self.visible = false;
         self.radios.close();
@@ -1760,17 +1744,30 @@ impl Launcher {
 
     fn drain_file_results(&mut self) {
         let mut latest = None;
+        let mut icons_changed = false;
         while let Ok(results) = self.file_events.try_recv() {
-            // Icons are cached even for results that are already outdated.
-            self.icons.extend(results.icons);
-            if let Some(hits) = results.hits
-                && self.file_query.accepts(&results.request)
-            {
-                latest = Some(hits);
+            match results {
+                FileResults::Hits { request, hits } => {
+                    if self.file_query.accepts(&request) {
+                        latest = Some(hits);
+                    }
+                }
+                FileResults::Icons(icons) => {
+                    // Apply all changes in order, even after a query is
+                    // cancelled. Only file artwork can be retired here.
+                    for key in icons.retired {
+                        self.icons.remove(&key);
+                        self.renderer.remove_icon(&key);
+                    }
+                    self.icons.extend(icons.loaded);
+                    icons_changed = true;
+                }
             }
         }
         let Some(hits) = latest else {
-            self.invalidate();
+            if icons_changed {
+                self.invalidate();
+            }
             return;
         };
 

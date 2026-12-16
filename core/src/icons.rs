@@ -1,6 +1,7 @@
-//! Executable icon keys shared by open windows and audio sessions.
-//! Pixel storage stays with the UI; the worker retains only live keys.
+//! Icon keys and cache updates for files, open windows and audio sessions.
+//! Pixel storage stays with the UI; workers retain keys, not image buffers.
 
+pub mod files;
 pub mod pixels;
 
 use std::collections::{HashMap, HashSet};
