@@ -106,7 +106,23 @@ impl ResultItem {
 
     /// The Enter label shown beside the selected result.
     pub fn enter_label(&self) -> &'static str {
-        self.verb.unwrap_or(self.kind.verb())
+        self.verb.unwrap_or_else(|| match &self.action {
+            Action::None => "",
+            Action::Shell { command, .. } if command.is_empty() => "",
+            _ => self.kind.verb(),
+        })
+    }
+
+    /// Shared by Tab, right-click and the hint. Don't allocate an action list
+    /// while painting or while the pointer is outside a valid result.
+    pub fn has_more(&self) -> bool {
+        self.drill.is_some()
+            || matches!(
+                self.action,
+                Action::Surface(_) | Action::Launch { .. } | Action::Command(Command::FocusWindow(_))
+            )
+            || matches!(&self.action, Action::Shell { command, .. } if !command.is_empty())
+            || self.path().is_some()
     }
 
     /// The list Tab opens: the result's actions. Empty if it has none.
@@ -241,7 +257,11 @@ impl Searcher {
                 } else {
                     command
                 },
-                "Command Prompt · Tab to run as administrator",
+                if command.is_empty() {
+                    "Command Prompt"
+                } else {
+                    "Command Prompt · Tab to run as administrator"
+                },
                 Action::Shell {
                     command: command.into(),
                     admin: false,
@@ -302,7 +322,7 @@ fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
 /// A new file query invalidates older rows immediately, even if it takes
 /// another index pass before a replacement arrives.
 pub fn pending_files() -> ResultItem {
-    ResultItem::new(Kind::File, "Searching files…", "", Action::None).verb("Wait")
+    ResultItem::new(Kind::File, "Searching files…", "", Action::None)
 }
 
 pub fn file_result(hit: FileHit) -> ResultItem {
@@ -325,6 +345,72 @@ mod tests {
         assert_eq!(item.action, Action::None);
         assert!(item.path().is_none());
         assert!(item.actions().is_empty());
+        assert!(!item.has_more());
+        assert_eq!(item.enter_label(), "");
+    }
+
+    #[test]
+    fn secondary_hints_match_available_actions_and_navigation() {
+        let cases = [
+            (
+                Kind::App,
+                Action::Launch {
+                    id: "app".into(),
+                    path: None,
+                    admin: false,
+                },
+            ),
+            (
+                Kind::Shell,
+                Action::Shell {
+                    command: String::new(),
+                    admin: false,
+                },
+            ),
+            (
+                Kind::Shell,
+                Action::Shell {
+                    command: "test".into(),
+                    admin: false,
+                },
+            ),
+            (Kind::Command, Action::Surface(0)),
+            (Kind::Command, Action::Command(Command::FocusWindow(1))),
+            (Kind::Command, Action::Command(Command::CloseWindow(1))),
+            (Kind::File, Action::Open("note.txt".into())),
+            (Kind::Folder, Action::Open("Documents".into())),
+            (Kind::Url, Action::Open("https://example.com".into())),
+            (Kind::Calc, Action::Copy("4".into())),
+            (Kind::Command, Action::Reveal("note.txt".into())),
+            (Kind::File, Action::None),
+        ];
+        for (kind, action) in cases {
+            let item = ResultItem::new(kind, "Item", "", action);
+            assert_eq!(
+                item.has_more(),
+                matches!(item.action, Action::Surface(_)) || !item.actions().is_empty(),
+                "{item:?}"
+            );
+        }
+
+        let mut drill = ResultItem::new(Kind::Command, "Networks", "", Action::None);
+        drill.drill = Some(Drill::WifiNetworks);
+        assert!(drill.has_more());
+        let preview = ResultItem::new(Kind::App, "Sample", "", Action::None).verb("Theme");
+        assert_eq!(preview.enter_label(), "Theme");
+        assert!(!preview.has_more());
+    }
+
+    #[test]
+    fn empty_command_awaits_input_without_advertising_actions() {
+        let mut searcher = Searcher::new();
+        for (query, ready) in [(">", false), (">  ", false), ("> test", true)] {
+            let rows = searcher.search(query, &[], &History::default(), &Config::default());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].has_more(), ready);
+            assert_eq!(rows[0].subtitle.contains("Tab"), ready);
+            assert_eq!(!rows[0].enter_label().is_empty(), ready);
+        }
     }
 
     #[test]

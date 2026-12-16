@@ -29,6 +29,7 @@ These controls apply to a normal session, **not** the preview.
 | Start with | What it does |
 | --- | --- |
 | **Alt+Space** → `vsc` | Find an app by name or alias. |
+| **Tab** or right-click a result | See more actions where available. For example, right-click a file to copy its path without opening it. **Esc** returns to the search. |
 | `?invoice` | Search files and folders without app results. |
 | `w code` | Find an open window by title without searching files. |
 | `sqrt(2) * 10` | Calculate locally. Press **Enter** to copy the answer. |

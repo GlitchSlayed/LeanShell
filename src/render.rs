@@ -204,6 +204,7 @@ struct Target {
     query_layout: Option<CachedLayout>,
     chip_layout: Option<CachedLayout>,
     titles: Vec<Option<CachedTitle>>,
+    hint: Vec<u16>,
 }
 
 pub struct Renderer {
@@ -397,6 +398,7 @@ impl Renderer {
                 query_layout: None,
                 chip_layout: None,
                 titles: Vec::new(),
+                hint: Vec::with_capacity(48),
                 rt,
             })
         }
@@ -515,6 +517,20 @@ unsafe fn caret_x(layout: &IDWriteTextLayout, pos: u32) -> f32 {
         let _ = layout.HitTestTextPosition(pos, false, &mut x, &mut y, &mut metrics);
     }
     x
+}
+
+fn write_hint(buffer: &mut Vec<u16>, verb: &str, more: bool) {
+    buffer.clear();
+    if !verb.is_empty() {
+        buffer.extend(verb.encode_utf16());
+        buffer.extend(" ↵".encode_utf16());
+    }
+    if more {
+        if !verb.is_empty() {
+            buffer.extend("   ".encode_utf16());
+        }
+        buffer.extend("Tab ⇥".encode_utf16());
+    }
 }
 
 unsafe fn draw_frame(
@@ -680,7 +696,11 @@ unsafe fn draw_frame(
                     }
                 }
 
-                let text_right = width - PAD - HINT_W;
+                // Reserve the same width whether selected or not. Otherwise
+                // every selection change would rebuild two title layouts.
+                let more = f.chip.is_none() && item.has_more();
+                let hint_w = if more { HINT_W + 48.0 } else { HINT_W };
+                let text_right = width - PAD - hint_w;
                 if t.titles.len() < f.rows {
                     t.titles.resize_with(f.rows, || None);
                 }
@@ -732,15 +752,16 @@ unsafe fn draw_frame(
                     );
                 }
 
-                if selected && !item.enter_label().is_empty() {
+                if selected && (more || !item.enter_label().is_empty()) {
                     brush.SetColor(&p.subtext);
-                    let hint = format!("{} \u{21B5}", item.enter_label());
-                    draw_text(
-                        rt,
-                        &hint,
+                    write_hint(&mut t.hint, item.enter_label(), more);
+                    rt.DrawText(
+                        &t.hint,
                         &fm.hint,
-                        rect(width - PAD - HINT_W, top, width - PAD - 14.0, top + ROW_H),
+                        &rect(text_right, top, width - PAD - 14.0, top + ROW_H),
                         brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
             }
@@ -1245,4 +1266,25 @@ pub(crate) unsafe fn bitmap(
     }
     cache.insert(key.to_string(), bitmap.clone());
     Some(bitmap)
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::write_hint;
+
+    #[test]
+    fn action_hint_reuses_storage_without_stale_or_unavailable_keys() {
+        let mut hint = Vec::with_capacity(48);
+        for (verb, more, expected) in [
+            ("Switch", true, "Switch ↵   Tab ⇥"),
+            ("Open", false, "Open ↵"),
+            ("", true, "Tab ⇥"),
+            ("", false, ""),
+            ("Theme", false, "Theme ↵"),
+        ] {
+            write_hint(&mut hint, verb, more);
+            assert_eq!(String::from_utf16(&hint).unwrap(), expected);
+            assert_eq!(hint.capacity(), 48);
+        }
+    }
 }

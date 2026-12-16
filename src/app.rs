@@ -1969,10 +1969,10 @@ impl Launcher {
 
     /// Opens the selected result's list: a command's items or the result's actions.
     fn enter_scope(&mut self) {
-        if self.scope.is_some() {
+        if self.scope.is_some() || self.surface.is_some() {
             return;
         }
-        let Some(item) = self.results.get(self.selected) else {
+        let Some(item) = self.results.get(self.selected).filter(|item| item.has_more()) else {
             return;
         };
         if let Action::Surface(index) = item.action {
@@ -2247,6 +2247,27 @@ impl Launcher {
         {
             self.selected = row;
             self.invalidate();
+        }
+    }
+
+    fn on_right_click(&mut self, x: i32, y: i32) {
+        if !self.visible
+            || self.scope.is_some()
+            || self.surface.is_some()
+            || self.morph.is_some()
+            || self.drag_press.is_some()
+            || self.slider_drag.is_some()
+        {
+            return;
+        }
+        let x = x as f32 * 96.0 / self.dpi as f32;
+        if (layout::PAD..layout::WIDTH - layout::PAD).contains(&x)
+            && let Some(row) = self.row_at(y)
+            && self.results.get(row).is_some_and(ResultItem::has_more)
+        {
+            // A context click can navigate, never perform the primary action.
+            self.selected = row;
+            self.enter_scope();
         }
     }
 
@@ -3294,6 +3315,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         // Suppress the Windows beep for Alt shortcuts handled by the launcher.
         WM_SYSCHAR => return LRESULT(0),
+        WM_RBUTTONUP => {
+            let (x, y) = mouse_pos(lparam);
+            with_launcher(|l| l.on_right_click(x, y));
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let point = mouse_pos(lparam);
             with_launcher(|l| {
