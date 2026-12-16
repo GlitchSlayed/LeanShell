@@ -52,3 +52,14 @@ The development fixture used Rust 1.99.1, one test thread, the Settings page and
 Counting calls to the Rust allocator and reallocator during those 900 warmed layouts gave **73,000 before and 0 after**. The new path retains capacity for the largest label seen. This does not measure all allocations in Settings: it excludes window creation, first-use growth, actual DirectWrite, graphics drivers, input and configuration I/O. It is not evidence of a Windows CPU, memory or frame-rate improvement.
 
 Run `cargo test --locked -p leanshell-render text::` and `cargo test --locked -p leanshell-core viewport::` for the reusable helpers. These unit tests do not rerun the allocation experiment. See the [native Settings checklist](../docs/vm-testing.md#native-settings-not-part-of-the-preview) for the Windows checks.
+
+## Dock geometry and release check · 2026-12-16
+
+Run `cargo test --locked -p leanshell-core --test dock_geometry -- --nocapture` on any supported Rust host. The [fixture](../core/tests/dock_geometry.rs) supplies synthetic handles and screen dimensions. It checks app slots against status controls, follows each notification page in host order, and navigates window lists down to a single visible row.
+
+- **328,708** app and status centers at 96–192 DPI, covering 720–3840 physical pixels on the main axis and three icon scales.
+- **92,450** tray icon centers and **26,328** window-list row centers at 96–288 DPI, including the pager and short final pages.
+
+These are layout checks, not measured mouse latency, CPU time or native Windows behavior. The [full-shell checklist](../docs/vm-testing.md#full-shell-tests-are-separate) covers real routing and anchor placement separately.
+
+The [portable dock checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/6dc900b1c21d293f83562b5fa2bdc780396e7804) cross-built with the Windows x64 GNU toolchain above. The shell was 2,759,680 bytes, Settings 1,409,427 bytes and setup 3,050,976 bytes. All three had resource sections. The two executables, `LICENSE` and `README.md` in the embedded archive matched the build outputs and source documents byte for byte. This did not run the installer.
