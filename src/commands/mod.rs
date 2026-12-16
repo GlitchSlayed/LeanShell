@@ -30,6 +30,7 @@ use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
+use leanshell_core::command::matching::{WindowMatcher, window_filter};
 use leanshell_core::icons::{ExecutableIcons, IconDelta};
 
 use crate::indexer::{self, IconPixels};
@@ -44,8 +45,6 @@ const SOUND_SETTINGS: &str = "ms-settings:sound";
 const NETWORK_FLYOUT: &str = "ms-availablenetworks:";
 const LOCATION_SETTINGS: &str = "ms-settings:privacy-location";
 const WIFI_KEYWORDS: [&str; 4] = ["wifi", "wi-fi", "wireless", "wlan"];
-/// A query that starts with this lists open windows.
-const WINDOW_PREFIX: &str = "w ";
 const MAX_WINDOWS: usize = 30;
 /// The worker reads the state again after this many requests or this long,
 /// even if more requests wait.
@@ -360,14 +359,14 @@ fn open(title: &str, link: &str) -> ResultItem {
 
 /// Whether the query lists open windows instead of searching.
 pub fn is_window_query(query: &str) -> bool {
-    query.trim_start().to_lowercase().starts_with(WINDOW_PREFIX)
+    window_filter(query).is_some()
 }
 
 /// Command results for `query`, shown above apps.
 pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     // "w" alone is the start of many queries; only "w " lists windows.
-    if let Some(filter) = query.trim_start().to_lowercase().strip_prefix(WINDOW_PREFIX) {
-        return window_items(filter.trim(), &state.windows);
+    if let Some(filter) = window_filter(query) {
+        return window_items(filter, &state.windows);
     }
     let query = query.trim().to_lowercase();
     if query.is_empty() || query.starts_with(['>', '?']) {
@@ -853,13 +852,10 @@ fn time_items(words: &[&str]) -> Vec<ResultItem> {
 }
 
 fn window_items(filter: &str, windows: &[open_windows::Window]) -> Vec<ResultItem> {
-    let words: Vec<&str> = filter.split_whitespace().collect();
+    let mut matcher = WindowMatcher::new(filter);
     windows
         .iter()
-        .filter(|w| {
-            let text = format!("{} {}", w.title, open_windows::program_name(&w.exe)).to_lowercase();
-            words.iter().all(|word| text.contains(word))
-        })
+        .filter(|w| matcher.matches(&w.title, open_windows::program_name(&w.exe)))
         .take(MAX_WINDOWS)
         .map(|w| {
             let mut item = row(

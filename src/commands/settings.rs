@@ -72,30 +72,7 @@ pub const PAGES: &[(&str, &str, &str)] = &[
 /// Pages where every query word starts a word of the title or its search
 /// words, best first. Queries shorter than 3 characters match nothing.
 pub fn find(query: &str) -> Vec<(&'static str, &'static str)> {
-    let query = query.trim().to_lowercase();
-    if query.chars().count() < 3 {
-        return Vec::new();
-    }
-    let mut found: Vec<_> = PAGES
-        .iter()
-        .filter_map(|&(title, extra, link)| {
-            let title_lower = title.to_lowercase();
-            let words: Vec<&str> = title_lower
-                .split(|c: char| !c.is_alphanumeric())
-                .chain(extra.split(' '))
-                .filter(|w| !w.is_empty())
-                .collect();
-            let all = query.split_whitespace().all(|q| words.iter().any(|w| w.starts_with(q)));
-            // Titles that start with the query rank first.
-            all.then_some((!title_lower.starts_with(&query), title, link))
-        })
-        .collect();
-    found.sort();
-    found
-        .into_iter()
-        .take(3)
-        .map(|(_, title, link)| (title, link))
-        .collect()
+    leanshell_core::command::matching::settings_pages(query, PAGES)
 }
 
 #[cfg(test)]

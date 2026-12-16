@@ -42,3 +42,16 @@ Build each revision with `cargo build --locked --release -p leanshell-core --exa
 When the index is unavailable, the worker previously sent an empty result and still waited for the 80 ms second-pass debounce before scanning profile folders. In a Linux simulation of the worker's control flow, the index stub always failed to open and a temporary profile contained one matching file. The median of seven requests was 80.47 ms before and 0.055 ms after the change. This is a check that the **artificial wait is no longer on the offline path**, not a prediction of Windows or real-drive search latency. The normal second pass still waits for typing to pause when an index session exists.
 
 For a Windows check use a disposable guest where the index is already unavailable, without changing services. Verify a unique test document appears in a file-only query, a no-match query clears the waiting row, and erasing a query while scanning doesn't bring back stale results. The [fallback tests](../src/files/fallback.rs) use temporary folders only.
+
+## Command matching
+
+The [Settings page and window matchers](../core/src/command/matching.rs) do not open any settings or call Windows. Settings keeps only the best three pages. The `w ` prefix check borrows the query, and the window matcher reuses a text buffer for ASCII titles while preserving full-string Unicode case conversion.
+
+A paired Rust 1.99.1 Linux check against [the previous matcher](https://github.com/GlitchSlayed/LeanShell/commit/00c60da450bbdeba82c998902bee05d2e7562615) returned identical ordered results for 7,189 queries over all 41 Settings pages and 1,156 filters over 160 synthetic windows. Queries included mixed case, multiple words, punctuation and Unicode. A counting allocator measured these **isolated** no-match cases, with inputs prepared before counting:
+
+| Fixture | Previous allocation/reallocation calls | New |
+| --- | ---: | ---: |
+| 1,000 Settings lookups for `nonesuch` | 95,000 | 0 |
+| 100 filters for `nonesuch`, each over 100 ASCII window titles | 30,100 | 300 |
+
+The window fixture used `Project {i} - editor` and `Tool.exe`; results were empty, so this excludes constructing matching action rows, UI layout and drawing. These aren't end-to-end Windows timings. Run `cargo test --locked -p leanshell-core command::matching` for ranking, case handling and query routing.

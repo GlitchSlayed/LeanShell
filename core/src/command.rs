@@ -1,5 +1,7 @@
 //! System commands, media control, and power actions models.
 
+pub mod matching;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
