@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use leanshell_core::{editor::Editor, viewport::Viewport};
+use leanshell_render::text::{compose, encode_label};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -415,7 +416,6 @@ enum BgEvent {
     InstallDone(Result<(), String>),
 }
 
-#[derive(Clone)]
 struct Formats {
     h1: IDWriteTextFormat,
     h2: IDWriteTextFormat,
@@ -639,6 +639,7 @@ struct SettingsApp {
     autostart: bool,
     exclusive_registered: bool,
     powertoys_enabled: bool,
+    shortcut_conflict: bool,
     pinned_count: usize,
     page: Page,
     onboarding: bool,
@@ -654,6 +655,7 @@ struct SettingsApp {
     bg_queue: Arc<Mutex<Vec<BgEvent>>>,
     hits: Vec<(Rect, HitAction)>,
     focus: ControlFocus,
+    labels: Labels,
     hovered: Option<usize>,
     tracking_mouse: bool,
 }
@@ -674,6 +676,7 @@ impl SettingsApp {
         let exclusive_registered = leanshell_platform_win::is_exclusive_shell_registered();
         let powertoys_enabled = crate::system::powertoys_run_enabled().unwrap_or(false);
         let autostart = crate::system::autostart_enabled();
+        let shortcut_conflict = crate::system::has_shortcut_conflict(&config.hotkey, powertoys_enabled);
 
         let app = Self {
             hwnd,
@@ -688,6 +691,7 @@ impl SettingsApp {
             autostart,
             exclusive_registered,
             powertoys_enabled,
+            shortcut_conflict,
             pinned_count,
             page: initial_page,
             onboarding: welcome,
@@ -707,6 +711,7 @@ impl SettingsApp {
             bg_queue: Arc::new(Mutex::new(Vec::new())),
             hits: Vec::new(),
             focus: ControlFocus::default(),
+            labels: Labels::default(),
             hovered: None,
             tracking_mouse: false,
         };
@@ -737,6 +742,12 @@ impl SettingsApp {
         };
         match store.set(key, value) {
             Ok(updated) => {
+                // Only a changed shortcut needs parsing. A repaint (including
+                // mouse hover) must not parse two key strings every time.
+                if self.config.hotkey != updated.hotkey {
+                    self.shortcut_conflict =
+                        crate::system::has_shortcut_conflict(&updated.hotkey, self.powertoys_enabled);
+                }
                 self.config = updated;
                 self.status_message.clear();
                 crate::system::notify_launcher();
@@ -777,6 +788,7 @@ impl SettingsApp {
         self.focus.painted = false;
         let mut relayout;
         let mut drew_focus = false;
+        let mut labels = std::mem::take(&mut self.labels);
 
         let res = {
             let target = match self.renderer.ensure_target(self.hwnd) {
@@ -785,7 +797,7 @@ impl SettingsApp {
             };
             let rt = target.rt.clone();
             let brush = target.brush.clone();
-            let formats = self.renderer.formats.clone();
+            let formats = &self.renderer.formats;
 
             // SAFETY: Paired BeginPaint/EndDraw on valid HWND render target.
             unsafe {
@@ -797,7 +809,8 @@ impl SettingsApp {
                     draw_onboarding(
                         &rt,
                         &brush,
-                        &formats,
+                        formats,
+                        &mut labels,
                         &p,
                         size.width,
                         self.onboarding_step,
@@ -808,7 +821,8 @@ impl SettingsApp {
                     draw_sidebar(
                         &rt,
                         &brush,
-                        &formats,
+                        formats,
+                        &mut labels,
                         &p,
                         size.height,
                         self.page,
@@ -829,7 +843,8 @@ impl SettingsApp {
                     let content_h = draw_page_content(
                         &rt,
                         &brush,
-                        &formats,
+                        formats,
+                        &mut labels,
                         &p,
                         content_x,
                         content_w,
@@ -882,6 +897,7 @@ impl SettingsApp {
             }
         };
 
+        self.labels = labels;
         self.hits = new_hits;
         if let Err(e) = res {
             self.hits.clear();
@@ -1428,17 +1444,30 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// A window owns the buffers across draw passes. Nested card labels can
+/// format inline values without invalidating the caller's caption.
+#[derive(Default)]
+struct Labels {
+    units: Vec<u16>,
+    inline: String,
+    caption: String,
+}
+
 unsafe fn draw_text(
+    units: &mut Vec<u16>,
     rt: &ID2D1HwndRenderTarget,
     text: &str,
     fmt: &IDWriteTextFormat,
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    // SAFETY: Draws UTF-16 text into an active Direct2D BeginDraw/EndDraw block.
+    // DirectWrite takes an explicit length, unlike the Win32 window title.
+    encode_label(units, text);
+    // SAFETY: The slice remains valid throughout this synchronous DrawText
+    // call inside the target's active BeginDraw/EndDraw block.
     unsafe {
         rt.DrawText(
-            &wide(text),
+            units,
             fmt,
             &rect,
             brush,
@@ -1453,6 +1482,7 @@ unsafe fn draw_sidebar(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     fm: &Formats,
+    labels: &mut Labels,
     p: &Palette,
     height: f32,
     active: Page,
@@ -1495,6 +1525,7 @@ unsafe fn draw_sidebar(
         );
         brush.SetColor(&p.accent_text);
         draw_text(
+            &mut labels.units,
             rt,
             "\u{E770}",
             &fm.glyph,
@@ -1509,6 +1540,7 @@ unsafe fn draw_sidebar(
         );
         brush.SetColor(&p.text);
         draw_text(
+            &mut labels.units,
             rt,
             crate::channel::NAME,
             &fm.h2,
@@ -1555,6 +1587,7 @@ unsafe fn draw_sidebar(
 
             brush.SetColor(if selected { &p.accent } else { &p.subtext });
             draw_text(
+                &mut labels.units,
                 rt,
                 item.icon(),
                 &fm.glyph,
@@ -1569,6 +1602,7 @@ unsafe fn draw_sidebar(
             );
             brush.SetColor(&p.text);
             draw_text(
+                &mut labels.units,
                 rt,
                 item.label(),
                 if selected { &fm.body_semi } else { &fm.body },
@@ -1596,7 +1630,8 @@ struct Layout<'a> {
     w: f32,
     y: f32,
     hits: &'a mut Vec<(Rect, HitAction)>,
-    hovered_idx: Option<usize>,
+    units: &'a mut Vec<u16>,
+    inline: &'a mut String,
 }
 
 impl<'a> Layout<'a> {
@@ -1605,6 +1640,7 @@ impl<'a> Layout<'a> {
         unsafe {
             self.brush.SetColor(&self.p.text);
             draw_text(
+                self.units,
                 self.rt,
                 title,
                 &self.fm.h1,
@@ -1621,6 +1657,7 @@ impl<'a> Layout<'a> {
             if !subtitle.is_empty() {
                 self.brush.SetColor(&self.p.subtext);
                 draw_text(
+                    self.units,
                     self.rt,
                     subtitle,
                     &self.fm.small,
@@ -1644,6 +1681,7 @@ impl<'a> Layout<'a> {
         unsafe {
             self.brush.SetColor(&self.p.subtext);
             draw_text(
+                self.units,
                 self.rt,
                 label,
                 &self.fm.body_semi,
@@ -1680,6 +1718,7 @@ impl<'a> Layout<'a> {
             self.brush
                 .SetColor(if warn { &self.p.warning_text } else { &self.p.text });
             draw_text(
+                self.units,
                 self.rt,
                 msg,
                 &self.fm.body,
@@ -1726,6 +1765,7 @@ impl<'a> Layout<'a> {
                 r.y + 10.0
             };
             draw_text(
+                self.units,
                 self.rt,
                 title,
                 &self.fm.body_semi,
@@ -1742,6 +1782,7 @@ impl<'a> Layout<'a> {
                 self.brush
                     .SetColor(if warn { &self.p.warning_text } else { &self.p.subtext });
                 draw_text(
+                    self.units,
                     self.rt,
                     desc,
                     &self.fm.small,
@@ -1825,7 +1866,7 @@ impl<'a> Layout<'a> {
                 }
                 self.brush
                     .SetColor(if selected { &self.p.accent_text } else { &self.p.text });
-                draw_text(self.rt, label, &self.fm.center_small, pr.d2d(), self.brush);
+                draw_text(self.units, self.rt, label, &self.fm.center_small, pr.d2d(), self.brush);
                 self.hits.push((pr, HitAction::SetChoice { key, value: val }));
                 px += pill_w;
             }
@@ -1869,12 +1910,13 @@ impl<'a> Layout<'a> {
                 self.brush.SetColor(&self.p.card_border);
                 self.rt.DrawRoundedRectangle(&btn.rounded(6.0), self.brush, 1.0, None);
                 self.brush.SetColor(&self.p.text);
-                draw_text(self.rt, label, &self.fm.center_small, btn.d2d(), self.brush);
+                draw_text(self.units, self.rt, label, &self.fm.center_small, btn.d2d(), self.brush);
             }
             self.brush.SetColor(&self.p.text);
             draw_text(
+                self.units,
                 self.rt,
-                &format!("{value}{suffix}"),
+                compose(self.inline, format_args!("{value}{suffix}")),
                 &self.fm.center_small,
                 val_r.d2d(),
                 self.brush,
@@ -1914,7 +1956,14 @@ impl<'a> Layout<'a> {
                 .SetColor(if danger { &self.p.danger } else { &self.p.accent });
             self.rt.FillRoundedRectangle(&br.rounded(6.0), self.brush);
             self.brush.SetColor(&self.p.accent_text);
-            draw_text(self.rt, btn_label, &self.fm.center_small, br.d2d(), self.brush);
+            draw_text(
+                self.units,
+                self.rt,
+                btn_label,
+                &self.fm.center_small,
+                br.d2d(),
+                self.brush,
+            );
             self.hits.push((br, action));
         }
     }
@@ -1944,7 +1993,7 @@ impl<'a> Layout<'a> {
                 self.brush.SetColor(&self.p.card_border);
                 self.rt.DrawRoundedRectangle(&r.rounded(6.0), self.brush, 1.0, None);
                 self.brush.SetColor(&self.p.text);
-                draw_text(self.rt, name, &self.fm.center_small, r.d2d(), self.brush);
+                draw_text(self.units, self.rt, name, &self.fm.center_small, r.d2d(), self.brush);
             }
             self.hits.push((r, action(value)));
             x += width + 6.0;
@@ -1982,12 +2031,12 @@ impl<'a> Layout<'a> {
                 .DrawRoundedRectangle(&box_r.rounded(6.0), self.brush, if active { 1.5 } else { 1.0 }, None);
 
             let shown = if text.is_empty() && !active {
-                placeholder.to_string()
-            } else if let Some(pos) = caret {
-                let c = pos.min(text.len());
-                format!("{}|{}", &text[..c], &text[c..])
+                placeholder
+            } else if let Some(caret) = caret {
+                let (before, after) = text.split_at(caret);
+                compose(self.inline, format_args!("{before}|{after}"))
             } else {
-                text.to_string()
+                text
             };
             self.brush.SetColor(if text.is_empty() && !active {
                 &self.p.subtext
@@ -1995,8 +2044,9 @@ impl<'a> Layout<'a> {
                 &self.p.text
             });
             draw_text(
+                self.units,
                 self.rt,
-                &shown,
+                shown,
                 &self.fm.mono,
                 Rect {
                     x: box_r.x + 8.0,
@@ -2017,6 +2067,7 @@ unsafe fn draw_onboarding(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     fm: &Formats,
+    labels: &mut Labels,
     p: &Palette,
     w: f32,
     step: usize,
@@ -2035,7 +2086,8 @@ unsafe fn draw_onboarding(
         w: cw,
         y: start_y,
         hits,
-        hovered_idx: app.hovered,
+        units: &mut labels.units,
+        inline: &mut labels.inline,
     };
 
     // SAFETY: Active BeginDraw on rt.
@@ -2043,7 +2095,7 @@ unsafe fn draw_onboarding(
         match step {
             0 => {
                 layout.heading(
-                    &format!("Welcome to {}", crate::channel::NAME),
+                    compose(&mut labels.caption, format_args!("Welcome to {}", crate::channel::NAME)),
                     "100% native Win32 + Direct2D Windows 11 shell replacement with ~0% idle overhead.",
                 );
                 layout.toggle(
@@ -2114,7 +2166,7 @@ unsafe fn draw_onboarding(
             HitAction::OnboardingFinish
         };
         layout.button_row(
-            &format!("Step {} of 3", step + 1),
+            compose(&mut labels.caption, format_args!("Step {} of 3", step + 1)),
             "You can change any setting later in LeanShell Settings.",
             next_label,
             false,
@@ -2129,6 +2181,7 @@ unsafe fn draw_page_content(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     fm: &Formats,
+    labels: &mut Labels,
     p: &Palette,
     x: f32,
     w: f32,
@@ -2146,7 +2199,8 @@ unsafe fn draw_page_content(
         w,
         y: start_y,
         hits,
-        hovered_idx: app.hovered,
+        units: &mut labels.units,
+        inline: &mut labels.inline,
     };
 
     // SAFETY: Active BeginDraw on rt; all hit rects are in window DIPs matching WM_LBUTTONDOWN.
@@ -2236,12 +2290,12 @@ unsafe fn draw_page_content(
                 };
                 l.button_row(
                     "Launcher Shortcut",
-                    &format!("Current: {}", app.config.hotkey),
+                    compose(&mut labels.caption, format_args!("Current: {}", app.config.hotkey)),
                     hk_text,
                     false,
                     HitAction::StartHotkeyCapture,
                 );
-                if crate::system::has_shortcut_conflict(&app.config.hotkey, app.powertoys_enabled) {
+                if app.shortcut_conflict {
                     l.banner("Conflict: PowerToys Run is enabled and also uses Alt+Space.", true);
                 }
                 l.choices(
@@ -2341,7 +2395,10 @@ unsafe fn draw_page_content(
                 );
                 l.button_row(
                     "Pinned Dock Apps",
-                    &format!("Currently pinned: {} app(s)", app.pinned_count),
+                    compose(
+                        &mut labels.caption,
+                        format_args!("Currently pinned: {} app(s)", app.pinned_count),
+                    ),
                     "Unpin All",
                     true,
                     HitAction::UnpinAll,
@@ -2509,7 +2566,14 @@ unsafe fn draw_page_content(
                 l.brush.SetColor(&l.p.accent);
                 l.rt.FillRoundedRectangle(&add_btn.rounded(6.0), l.brush);
                 l.brush.SetColor(&l.p.accent_text);
-                draw_text(l.rt, "Add Exclusion", &l.fm.center_small, add_btn.d2d(), l.brush);
+                draw_text(
+                    l.units,
+                    l.rt,
+                    "Add Exclusion",
+                    &l.fm.center_small,
+                    add_btn.d2d(),
+                    l.brush,
+                );
                 l.hits.push((add_btn, HitAction::AddExcludeFolder));
                 l.y += 34.0;
 
@@ -2532,8 +2596,9 @@ unsafe fn draw_page_content(
                     l.rt.DrawRoundedRectangle(&cr.rounded(12.0), l.brush, 1.0, None);
                     l.brush.SetColor(&l.p.text);
                     draw_text(
+                        l.units,
                         l.rt,
-                        &format!("{folder}  \u{00D7}"),
+                        compose(&mut labels.caption, format_args!("{folder}  \u{00D7}")),
                         &l.fm.center_small,
                         cr.d2d(),
                         l.brush,
@@ -2544,7 +2609,10 @@ unsafe fn draw_page_content(
                 l.y += 36.0;
             }
             Page::About => {
-                l.heading(&format!("About {}", crate::channel::NAME), &app.update_status);
+                l.heading(
+                    compose(&mut labels.caption, format_args!("About {}", crate::channel::NAME)),
+                    &app.update_status,
+                );
                 l.choices(
                     "Automatic Updates",
                     "Download and hot-restart when idle (auto), notify in launcher/settings, or turn off.",

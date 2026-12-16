@@ -229,6 +229,7 @@ version = "0.0.14"
 dependencies = [
  "leanshell-core",
  "leanshell-platform-win",
+ "leanshell-render",
  "serde",
  "serde_json",
  "sha2",

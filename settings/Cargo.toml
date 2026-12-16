@@ -12,6 +12,7 @@ nightly = []
 
 [dependencies]
 leanshell-core = { path = "../core" }
+leanshell-render = { path = "../render" }
 leanshell-platform-win = { path = "../platform-win" }
 toml_edit = "0.23"
 serde = { version = "1", features = ["derive"] }
