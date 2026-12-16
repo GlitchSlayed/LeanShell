@@ -43,8 +43,8 @@ pub struct IconDelta<T> {
 
 #[derive(Default)]
 pub struct ExecutableIcons {
-    /// True while referenced by the current snapshot. Reset after collection.
-    resident: HashMap<String, bool>,
+    /// The current window and mixer reference bits for each loaded icon.
+    resident: HashMap<String, u8>,
     scratch: String,
 }
 
@@ -54,20 +54,51 @@ impl ExecutableIcons {
     pub fn refresh<'a, T>(
         &mut self,
         paths: impl IntoIterator<Item = &'a str>,
+        load: impl FnMut(&str) -> Option<T>,
+    ) -> IconDelta<T> {
+        self.refresh_sources(Some(paths), Some([]), load)
+    }
+
+    /// None leaves that source's references intact. Some(empty) explicitly
+    /// drops them. A shared executable is retired only after both let go.
+    pub fn refresh_sources<'a, T>(
+        &mut self,
+        windows: Option<impl IntoIterator<Item = &'a str>>,
+        sessions: Option<impl IntoIterator<Item = &'a str>>,
         mut load: impl FnMut(&str) -> Option<T>,
     ) -> IconDelta<T> {
+        const WINDOWS: u8 = 1;
+        const SESSIONS: u8 = 2;
+        if windows.is_none() && sessions.is_none() {
+            return IconDelta {
+                loaded: Vec::new(),
+                retired: Vec::new(),
+            };
+        }
+        let mut clear = 0;
+        if windows.is_some() {
+            clear |= WINDOWS;
+        }
+        if sessions.is_some() {
+            clear |= SESSIONS;
+        }
+        for owners in self.resident.values_mut() {
+            *owners &= !clear;
+        }
         let mut loaded = Vec::new();
         let mut failed = HashSet::new();
-        for path in paths {
+        let windows = windows.into_iter().flatten().map(|path| (WINDOWS, path));
+        let sessions = sessions.into_iter().flatten().map(|path| (SESSIONS, path));
+        for (source, path) in windows.chain(sessions) {
             if path.is_empty() {
                 continue;
             }
             write_key(&mut self.scratch, path);
-            if let Some(referenced) = self.resident.get_mut(&self.scratch) {
-                *referenced = true;
+            if let Some(owners) = self.resident.get_mut(&self.scratch) {
+                *owners |= source;
             } else if !failed.contains(&self.scratch) {
                 if let Some(pixels) = load(path) {
-                    self.resident.insert(self.scratch.clone(), true);
+                    self.resident.insert(self.scratch.clone(), source);
                     loaded.push((self.scratch.clone(), pixels));
                 } else {
                     failed.insert(self.scratch.clone());
@@ -77,7 +108,7 @@ impl ExecutableIcons {
 
         let retired = self
             .resident
-            .extract_if(|_, referenced| !std::mem::take(referenced))
+            .extract_if(|_, owners| *owners == 0)
             .map(|(key, _)| key)
             .collect();
         IconDelta { loaded, retired }
@@ -107,6 +138,67 @@ pub fn update_fallbacks<'a, T: Clone + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixer_updates_do_not_evict_window_icons_or_retain_stale_mixer_icons() {
+        const OMIT: Option<[&str; 0]> = None;
+        let mut icons = ExecutableIcons::default();
+        let initial = icons.refresh_sources(Some(["A", "B"]), Some(["b", "C"]), |_| Some(1));
+        assert_eq!(initial.loaded.len(), 3);
+        let audio = icons.refresh_sources(OMIT, Some(["D"]), |_| Some(2));
+        assert_eq!(audio.retired, ["exe:c"]);
+        assert_eq!(audio.loaded, [("exe:d".into(), 2)]);
+        let no_op = icons.refresh_sources(OMIT, OMIT, |_| Some(3));
+        assert!(no_op.loaded.is_empty() && no_op.retired.is_empty());
+        let crossover: IconDelta<u8> = icons.refresh_sources(Some(["d"]), Some(["b", "a"]), |_| {
+            panic!("the ownership handoff must reuse the original icon")
+        });
+        assert!(crossover.loaded.is_empty() && crossover.retired.is_empty());
+        assert_eq!(icons.refresh_sources(Some([]), OMIT, |_| Some(1)).retired, ["exe:d"]);
+        assert_eq!(icons.refresh_sources(OMIT, Some([]), |_| Some(1)).retired.len(), 2);
+        assert!(icons.resident.is_empty());
+    }
+
+    #[test]
+    fn partial_icons_match_rebuilding_the_union_after_each_change() {
+        let names = ["a", "b", "c", "d", "e"];
+        let paths = |bits: usize| {
+            names
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, &s)| (bits & (1 << i) != 0).then_some(s))
+        };
+        let mut cache = ExecutableIcons::default();
+        let mut windows = 0;
+        let mut sessions = 0;
+        let mut current = HashSet::new();
+        for i in 0..4096 {
+            let next = (i * 941 + 17) % 1024;
+            let read_windows = i % 3 != 0;
+            let read_sessions = i % 5 != 0;
+            if read_windows {
+                windows = next & 31;
+            }
+            if read_sessions {
+                sessions = next >> 5;
+            }
+            let delta = cache.refresh_sources(
+                read_windows.then(|| paths(windows)),
+                read_sessions.then(|| paths(sessions)),
+                |_| Some(()),
+            );
+            for key in delta.retired {
+                assert!(current.remove(&key));
+            }
+            for (key, ()) in delta.loaded {
+                assert!(current.insert(key));
+            }
+            let expected = paths(windows | sessions)
+                .filter_map(executable_key)
+                .collect::<HashSet<_>>();
+            assert_eq!(current, expected);
+        }
+    }
 
     #[test]
     fn dock_fallbacks_preserve_scaled_artwork_until_retired() {

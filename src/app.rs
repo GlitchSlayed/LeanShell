@@ -2027,24 +2027,9 @@ impl Launcher {
         self.radios.take();
         while let Ok(event) = self.command_events.try_recv() {
             match event {
-                commands::Event::State(mut state, icons, ran) => {
-                    // The worker read this before running every command sent,
-                    // so keep what the launcher shows for those.
-                    if ran < self.commands_sent {
-                        let shown = &self.command_state;
-                        state.wifi = shown.wifi.clone();
-                        state.bluetooth = shown.bluetooth.clone();
-                        state.audio = shown.audio.clone();
-                        state.outputs = shown.outputs.clone();
-                        for session in &mut state.sessions {
-                            if let Some(old) = shown.sessions.iter().find(|s| s.pid == session.pid) {
-                                session.volume = old.volume;
-                                session.muted = old.muted;
-                            }
-                        }
-                    }
-                    changed |= !icons.loaded.is_empty() || !icons.retired.is_empty() || self.command_state != *state;
-                    self.command_state = *state;
+                commands::Event::State(state, icons, ran, sources) => {
+                    changed |= self.command_state.merge(*state, sources, ran < self.commands_sent);
+                    changed |= !icons.loaded.is_empty() || !icons.retired.is_empty();
                     if let Some(dock) = &mut self.dock {
                         dock.update_icons(&icons.loaded, &icons.retired);
                     }
@@ -2458,17 +2443,14 @@ impl Launcher {
         self.leave_scope();
         self.radios.close();
         if let Some(wifi) = radio {
-            updates = surface::Updates {
-                clock: false,
-                devices: true,
-            };
+            updates = surface::Updates::default();
             self.radios.open(wifi, self.hwnd, WM_APP_COMMANDS);
         }
         let rows_before = self.window_rows();
         self.surface = Some(OpenSurface {
             calendar: CalendarCursor::default(),
             updates,
-            last_minute: (updates.clock && updates.devices).then(commands::time::minute_stamp),
+            last_minute: (updates.clock && !updates.sources.is_empty()).then(commands::time::minute_stamp),
             index,
             widgets: Vec::new(),
             rects: Vec::new(),
@@ -2484,10 +2466,8 @@ impl Launcher {
         if self.window_rows() != rows_before {
             self.apply_size();
         }
-        if updates.devices {
-            if radio.is_none() {
-                self.commands.refresh();
-            }
+        if !updates.sources.is_empty() || radio.is_some() {
+            self.commands.refresh_for(updates.sources);
             // SAFETY: the timer belongs to this live launcher window, with no callback.
             unsafe {
                 SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
@@ -2508,11 +2488,17 @@ impl Launcher {
         let Some(open) = self.surface.take() else {
             return false;
         };
+        let radio = self.radios.wifi.is_some();
         self.radios.close();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
         }
         self.editor.set_text(&open.query);
+        // Live panels deliberately skip unrelated providers. Catch up once
+        // on return to launcher search, including the current window list.
+        if self.visible && (!open.updates.sources.is_empty() || radio) {
+            self.commands.refresh();
+        }
         self.update_results();
         true
     }
@@ -2926,20 +2912,20 @@ impl Launcher {
         let Some(open) = self.surface.as_mut().filter(|_| self.visible) else {
             return;
         };
-        if !open.updates.devices {
-            if open.updates.clock {
-                self.schedule_clock_tick();
-                self.update_surface();
-            }
-            return;
-        }
         if self.radios.wifi.is_some() {
             self.radios.take();
             self.radios.refresh(self.hwnd, WM_APP_COMMANDS);
             self.update_surface();
             return;
         }
-        self.commands.refresh();
+        if open.updates.sources.is_empty() {
+            if open.updates.clock {
+                self.schedule_clock_tick();
+                self.update_surface();
+            }
+            return;
+        }
+        self.commands.refresh_for(open.updates.sources);
         // Device changes arrive through drain_command_events. Do not rebuild
         // widgets from the same old state while the worker is still reading it.
         if open.updates.clock {
@@ -3565,7 +3551,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if l.visible
                     && let Some(open) = l.surface.as_mut().filter(|open| open.updates.clock)
                 {
-                    if open.updates.devices {
+                    if !open.updates.sources.is_empty() {
                         open.last_minute = Some(commands::time::minute_stamp());
                     } else {
                         l.schedule_clock_tick();

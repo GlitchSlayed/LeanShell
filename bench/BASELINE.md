@@ -78,3 +78,17 @@ A separate Linux comparison of the previous and updated native palette calculati
 Run `cargo test --locked -p leanshell-render text::tests` for the [cache and scroll tests](../render/src/text.rs). With eight visible titles, the initial frame builds eight layouts. Each of the next 40 one-row scrolls builds **one** more. The cases also cover changing size, UTF-16 ranges and failure during a replacement.
 
 A separate Linux probe compared the title loops with [the previous cache](https://github.com/GlitchSlayed/LeanShell/commit/499f2c496c50337b45d27d9f04ef29201e4b0530). A fake DirectWrite factory recorded the inputs to shaping and styling. After warmup, scrolling eight visible rows over 64 equal-sized Unicode titles with two highlight ranges per title for 1,000 steps took **8,000 → 1,000** layout requests and **32,000 → 0** Rust allocation/reallocation calls in the title loop. Hashes of the layout inputs matched for 11,001 frames including a further 10,000 mixed scroll, resize and text changes. Real DirectWrite can allocate on a miss. Neither the unit tests nor this probe measure Windows frame time or total renderer allocations.
+
+## Surface refresh work · 2026-12-16
+
+These are **calls to test doubles**, not Windows timings or measured power savings. A Linux harness ran 3,600 separate steady-state reads with all providers available, the same values each time, no concurrent actions and no queue coalescing. The [previous reader](https://github.com/GlitchSlayed/LeanShell/blob/4c01b52ae48c429183f0a65b4fbf878c6708e0fe/src/commands/mod.rs#L406-L423) called ten top-level functions each time. The [new reader](../src/commands/mod.rs) selects them from the [surface parts](../src/surface/mod.rs).
+
+| Requested state | Functions per read | Total calls | Window enumerations |
+| --- | ---: | ---: | ---: |
+| Full launcher, before and after | 10 | 36,000 | 3,600 |
+| [Now](../src/surface/now.toml): Wi-Fi, Bluetooth, master audio, media, battery | 5 | 18,000 | 0 |
+| [Sound](../src/surface/sound.toml): master audio, media, mixer, outputs | 4 | 14,400 | 0 |
+
+The other full-read functions are Night Light, color mode and the open-window list. A function can make several OS calls. The table excludes icon decoding and control actions. A queued full refresh or an action still requests the complete snapshot. Leaving a live device panel refreshes the launcher once. The dedicated Wi-Fi and Bluetooth panels keep their own workers.
+
+Run `cargo test --locked -p leanshell-core command::refresh` for all 262,144 ordered pairs of request sets and `cargo test --locked -p leanshell-core icons::tests` for independent window and mixer icon lifetimes. On Windows, `cargo test --locked -p leanshell time_and_device_work_follow_the_visible_controls` checks the actual built-in TOML files. Use the [VM checklist](../docs/vm-testing.md) for behavior that needs real devices.

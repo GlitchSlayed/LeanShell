@@ -1,6 +1,7 @@
 //! System commands, media control, and power actions models.
 
 pub mod matching;
+pub mod refresh;
 
 use serde::{Deserialize, Serialize};
 

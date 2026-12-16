@@ -8,6 +8,7 @@ pub mod radios;
 use std::path::PathBuf;
 
 use leanshell_core::calendar::{Cursor, Date, View};
+use leanshell_core::command::refresh::Sources;
 use serde::Deserialize;
 
 use crate::commands::{Command, State, glyph, media, time};
@@ -416,7 +417,7 @@ const LINK_SCHEMES: [&str; 4] = ["http", "https", "ms-settings", "mailto"];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Updates {
     pub clock: bool,
-    pub devices: bool,
+    pub sources: Sources,
 }
 
 impl Spec {
@@ -425,8 +426,15 @@ impl Spec {
         for part in &self.parts {
             match part {
                 Part::Clock { .. } | Part::Calendar { .. } => updates.clock = true,
-                Part::Link { .. } => {}
-                _ => updates.devices = true,
+                Part::Battery => updates.sources.include(Sources::BATTERY),
+                Part::Wifi => updates.sources.include(Sources::WIFI),
+                Part::Bluetooth => updates.sources.include(Sources::BLUETOOTH),
+                Part::Volume => updates.sources.include(Sources::AUDIO),
+                Part::Outputs => updates.sources.include(Sources::OUTPUTS),
+                Part::Apps => updates.sources.include(Sources::MIXER),
+                Part::Media => updates.sources.include(Sources::MEDIA),
+                // Dedicated network and device panels own their radio workers.
+                Part::Networks | Part::Devices | Part::Link { .. } => {}
             }
         }
         updates
@@ -732,29 +740,35 @@ mod tests {
         });
         assert_eq!(spec.updates(), Updates::default());
         spec.parts.push(Part::Clock { city: None });
-        assert_eq!(
-            spec.updates(),
-            Updates {
-                clock: true,
-                devices: false
-            }
-        );
+        assert!(spec.updates().clock && spec.updates().sources.is_empty());
         spec.parts.push(Part::Battery);
-        assert_eq!(
-            spec.updates(),
-            Updates {
-                clock: true,
-                devices: true
+        assert!(spec.updates().clock);
+        assert_eq!(spec.updates().sources, Sources::BATTERY);
+        for (source, expected) in [
+            (
+                include_str!("sound.toml"),
+                &[Sources::AUDIO, Sources::MIXER, Sources::OUTPUTS, Sources::MEDIA][..],
+            ),
+            (
+                include_str!("now.toml"),
+                &[
+                    Sources::AUDIO,
+                    Sources::BATTERY,
+                    Sources::WIFI,
+                    Sources::BLUETOOTH,
+                    Sources::MEDIA,
+                ][..],
+            ),
+            (include_str!("wifi.toml"), &[][..]),
+            (include_str!("bluetooth.toml"), &[][..]),
+        ] {
+            let spec: Spec = toml::from_str(source).unwrap();
+            let mut mask = Sources::default();
+            for &item in expected {
+                mask.include(item);
             }
-        );
-        let sound: Spec = toml::from_str(include_str!("sound.toml")).unwrap();
-        assert_eq!(
-            sound.updates(),
-            Updates {
-                clock: false,
-                devices: true
-            }
-        );
+            assert_eq!(spec.updates().sources, mask);
+        }
     }
 
     #[test]
@@ -762,7 +776,7 @@ mod tests {
         for (text, expanded) in [(include_str!("calendar.toml"), true), (include_str!("now.toml"), false)] {
             let spec: Spec = toml::from_str(text).unwrap();
             assert!(spec.updates().clock);
-            assert_eq!(spec.updates().devices, !expanded);
+            assert_eq!(spec.updates().sources.is_empty(), expanded);
             let widgets = resolve(&spec, &state(), "calendar", Cursor::default());
             assert_eq!(widgets.len(), 1);
             let widget = &widgets[0];

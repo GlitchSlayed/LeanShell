@@ -21,7 +21,6 @@ pub mod time;
 pub mod wifi;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -34,6 +33,7 @@ use windows::core::HSTRING;
 use leanshell_core::command::matching::{
     WindowMatcher, command_query, command_words, local_settings_prefix, quit_prefix, window_filter,
 };
+use leanshell_core::command::refresh::{Pending, Sources};
 use leanshell_core::icons::{ExecutableIcons, IconDelta};
 
 use crate::indexer::{self, IconPixels};
@@ -154,6 +154,66 @@ pub struct State {
     pub outputs: Vec<audio::Output>,
 }
 
+impl State {
+    /// An omitted provider means no new information, not an empty list or
+    /// a missing device. A pending command owns its optimistic controls until
+    /// the worker follows up with a complete, acknowledged read.
+    pub fn merge(&mut self, mut next: Self, sources: Sources, pending: bool) -> bool {
+        fn replace<T: PartialEq>(old: &mut T, new: T) -> bool {
+            if *old == new {
+                return false;
+            }
+            *old = new;
+            true
+        }
+        let mut changed = false;
+        if sources.has(Sources::APPEARANCE) {
+            changed |= replace(&mut self.night_light, next.night_light);
+            changed |= replace(&mut self.color_modes, next.color_modes);
+        }
+        if sources.has(Sources::BATTERY) {
+            changed |= replace(&mut self.battery, next.battery);
+        }
+        if sources.has(Sources::MIXER) {
+            if pending {
+                for session in &mut next.sessions {
+                    if let Some(old) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.pid == session.pid && s.exe == session.exe)
+                    {
+                        session.volume = old.volume;
+                        session.muted = old.muted;
+                    }
+                }
+            }
+            changed |= replace(&mut self.sessions, next.sessions);
+        }
+        if pending {
+            return changed;
+        }
+        if sources.has(Sources::WINDOWS) {
+            changed |= replace(&mut self.windows, next.windows);
+        }
+        if sources.has(Sources::WIFI) {
+            changed |= replace(&mut self.wifi, next.wifi);
+        }
+        if sources.has(Sources::BLUETOOTH) {
+            changed |= replace(&mut self.bluetooth, next.bluetooth);
+        }
+        if sources.has(Sources::AUDIO) {
+            changed |= replace(&mut self.audio, next.audio);
+        }
+        if sources.has(Sources::MEDIA) {
+            changed |= replace(&mut self.media, next.media);
+        }
+        if sources.has(Sources::OUTPUTS) {
+            changed |= replace(&mut self.outputs, next.outputs);
+        }
+        changed
+    }
+}
+
 /// The launcher is the sole owner. Queued work and completed replies only
 /// borrow its identity, so A → B → A cannot revive the first A.
 pub struct ListTicket(Weak<Drill>);
@@ -167,14 +227,14 @@ impl ListTicket {
 pub enum Event {
     /// New state, loaded and retired icons, and how many commands the worker
     /// had run when it read the state.
-    State(Box<State>, IconDelta<Arc<IconPixels>>, u64),
+    State(Box<State>, IconDelta<Arc<IconPixels>>, u64, Sources),
     /// The items of a list that Tab opened.
     List(ListTicket, Vec<ResultItem>),
     Failed(String),
 }
 
 enum Request {
-    Refresh(Arc<AtomicBool>),
+    Refresh(Arc<Pending>),
     List(ListTicket),
     Run(Command),
 }
@@ -182,7 +242,7 @@ enum Request {
 pub struct Commands {
     requests: Sender<Request>,
     active_list: Option<Arc<Drill>>,
-    refresh_pending: Arc<AtomicBool>,
+    refresh_pending: Arc<Pending>,
 }
 
 impl Commands {
@@ -190,7 +250,7 @@ impl Commands {
         Self {
             requests,
             active_list: None,
-            refresh_pending: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(Pending::default()),
         }
     }
 
@@ -212,13 +272,17 @@ impl Commands {
     /// Only one refresh may wait in the queue. Actions still enqueue in
     /// order and force a fresh state after they run.
     pub fn refresh(&self) {
-        if !self.refresh_pending.swap(true, Ordering::AcqRel)
+        self.refresh_for(Sources::ALL);
+    }
+
+    pub fn refresh_for(&self, sources: Sources) {
+        if self.refresh_pending.request(sources)
             && self
                 .requests
                 .send(Request::Refresh(Arc::clone(&self.refresh_pending)))
                 .is_err()
         {
-            self.refresh_pending.store(false, Ordering::Release);
+            self.refresh_pending.take();
         }
     }
 
@@ -270,18 +334,22 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
     let mut executable_icons = ExecutableIcons::default();
     let mut ran = 0;
     let mut night_light_written = 0;
-    let mut refresh = |ran: u64| {
-        let state = read_state(providers);
-        let windows = state.windows.iter().map(|window| window.exe.as_str());
-        let sessions = state.sessions.iter().map(|session| session.exe.as_str());
-        let icons = executable_icons.refresh(windows.chain(sessions), |path| {
+    let mut refresh = |ran: u64, sources: Sources| {
+        let state = read_state(providers, sources);
+        let windows = sources
+            .has(Sources::WINDOWS)
+            .then(|| state.windows.iter().map(|w| w.exe.as_str()));
+        let sessions = sources
+            .has(Sources::MIXER)
+            .then(|| state.sessions.iter().map(|s| s.exe.as_str()));
+        let icons = executable_icons.refresh_sources(windows, sessions, |path| {
             if providers.com() {
                 exe_icon(path, icon_size).map(Arc::new)
             } else {
                 None
             }
         });
-        send(Event::State(Box::new(state), icons, ran));
+        send(Event::State(Box::new(state), icons, ran, sources));
     };
     // Requests read ahead while checking for newer toggles; handled first.
     let mut queued = VecDeque::new();
@@ -289,7 +357,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
         // Handle the queued requests, then read the state once. Holding a
         // slider key queues many volume changes.
         let started = Instant::now();
-        let mut stale = false;
+        let mut needed = Sources::default();
         let mut handled = 0;
         let mut next = Some(first);
         while let Some(request) = next.take() {
@@ -298,8 +366,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                 Request::Refresh(pending) => {
                     // Release before reading: changes while a provider is
                     // running must be able to schedule one follow-up read.
-                    pending.store(false, Ordering::Release);
-                    stale = true;
+                    needed.include(pending.take());
                 }
                 Request::List(ticket) => {
                     if let Some(drill) = ticket.current() {
@@ -357,15 +424,15 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                         std::thread::sleep(Duration::from_millis(300));
                     }
                     ran += 1;
-                    stale = true;
+                    needed = Sources::ALL;
                 }
             }
             if handled < MAX_BATCH && started.elapsed() < MAX_BATCH_TIME {
                 next = queued.pop_front().or_else(|| requests.try_recv().ok());
             }
         }
-        if stale {
-            refresh(ran);
+        if !needed.is_empty() {
+            refresh(ran, needed);
         }
     }
 }
@@ -403,23 +470,37 @@ fn setting(command: &Command) -> Option<(std::mem::Discriminant<Command>, u32)> 
     Some((std::mem::discriminant(command), pid))
 }
 
-fn read_state(providers: Providers) -> State {
-    State {
-        night_light: night_light::read(),
-        color_modes: appearance::read(),
-        wifi: Some(providers.winrt().then(wifi::state).flatten()),
-        bluetooth: Some(providers.winrt().then(bluetooth::state).flatten()),
-        audio: Some(providers.com().then(audio::state).flatten()),
-        media: Some(providers.winrt().then(media::state).flatten()),
-        battery: Some(battery::state()),
-        windows: open_windows::list(),
-        sessions: if providers.com() { audio::sessions() } else { Vec::new() },
-        outputs: if providers.com() {
-            audio::outputs().unwrap_or_default()
-        } else {
-            Vec::new()
-        },
+fn read_state(providers: Providers, sources: Sources) -> State {
+    let mut state = State::default();
+    if sources.has(Sources::APPEARANCE) {
+        state.night_light = night_light::read();
+        state.color_modes = appearance::read();
     }
+    if sources.has(Sources::WIFI) {
+        state.wifi = Some(providers.winrt().then(wifi::state).flatten());
+    }
+    if sources.has(Sources::BLUETOOTH) {
+        state.bluetooth = Some(providers.winrt().then(bluetooth::state).flatten());
+    }
+    if sources.has(Sources::AUDIO) {
+        state.audio = Some(providers.com().then(audio::state).flatten());
+    }
+    if sources.has(Sources::MEDIA) {
+        state.media = Some(providers.winrt().then(media::state).flatten());
+    }
+    if sources.has(Sources::BATTERY) {
+        state.battery = Some(battery::state());
+    }
+    if sources.has(Sources::WINDOWS) {
+        state.windows = open_windows::list();
+    }
+    if sources.has(Sources::MIXER) && providers.com() {
+        state.sessions = audio::sessions();
+    }
+    if sources.has(Sources::OUTPUTS) && providers.com() {
+        state.outputs = audio::outputs().unwrap_or_default();
+    }
+    state
 }
 
 pub(crate) fn exe_icon(exe: &str, size: i32) -> Option<IconPixels> {
@@ -1224,6 +1305,48 @@ mod tests {
     }
 
     #[test]
+    fn partial_device_reads_do_not_replace_unrelated_or_optimistic_state() {
+        let mut shown = ready();
+        let old = shown.clone();
+        let missing = State {
+            audio: Some(None),
+            media: Some(None),
+            ..State::default()
+        };
+        assert!(!shown.merge(missing.clone(), Sources::AUDIO, true));
+        assert!(!shown.merge(missing.clone(), Sources::MEDIA, true));
+        assert_eq!(shown, old);
+        assert!(shown.merge(missing.clone(), Sources::AUDIO, false));
+        assert_eq!(shown.audio, Some(None));
+        assert_eq!(shown.windows, old.windows);
+        assert_eq!(shown.media, old.media);
+        assert!(!shown.merge(missing, Sources::AUDIO, false));
+        assert!(shown.merge(old.clone(), Sources::ALL, false));
+        assert_eq!(shown, old);
+    }
+
+    #[test]
+    fn pending_volume_does_not_cross_a_reused_process_id() {
+        let mut shown = State {
+            sessions: vec![audio::Session {
+                pid: 30,
+                exe: "editor.exe".into(),
+                name: "Editor".into(),
+                muted: false,
+                volume: 35,
+            }],
+            ..State::default()
+        };
+        let mut reply = shown.clone();
+        reply.sessions[0].volume = 70;
+        assert!(!shown.merge(reply.clone(), Sources::MIXER, true));
+        assert_eq!(shown.sessions[0].volume, 35);
+        reply.sessions[0].exe = "player.exe".into();
+        assert!(shown.merge(reply, Sources::MIXER, true));
+        assert_eq!(shown.sessions[0].volume, 70);
+    }
+
+    #[test]
     fn large_volume_steps_are_bounded_and_settings_aliases_stay_local() {
         let state = ready();
         for (query, expected) in [("vol +4294967295", 100), ("vol -4294967295", 0), ("vol +3", 46)] {
@@ -1474,6 +1597,27 @@ mod system_action_tests {
     }
 
     #[test]
+    fn pending_surface_reads_cannot_displace_a_full_refresh() {
+        let (tx, rx) = channel();
+        let commands = Commands::new(tx);
+        commands.refresh_for(Sources::default());
+        assert!(rx.try_recv().is_err());
+        commands.refresh_for(Sources::AUDIO);
+        commands.refresh();
+        commands.refresh_for(Sources::WIFI);
+        let Request::Refresh(pending) = rx.try_recv().unwrap() else {
+            panic!("missing combined refresh")
+        };
+        assert_eq!(pending.take(), Sources::ALL);
+        assert!(rx.try_recv().is_err());
+        commands.refresh_for(Sources::MIXER);
+        let Request::Refresh(pending) = rx.try_recv().unwrap() else {
+            panic!("missing next refresh")
+        };
+        assert_eq!(pending.take(), Sources::MIXER);
+    }
+
+    #[test]
     fn refresh_bursts_collapse_but_actions_and_later_refreshes_are_preserved() {
         let (tx, rx) = channel();
         let commands = Commands::new(tx);
@@ -1488,7 +1632,7 @@ mod system_action_tests {
         assert!(matches!(rx.try_recv(), Ok(Request::Run(Command::Volume(10)))));
         assert!(matches!(rx.try_recv(), Ok(Request::Run(Command::Volume(20)))));
         assert!(rx.try_recv().is_err());
-        pending.store(false, Ordering::Release);
+        assert_eq!(pending.take(), Sources::ALL);
         commands.refresh();
         assert!(matches!(rx.try_recv(), Ok(Request::Refresh(_))));
     }
