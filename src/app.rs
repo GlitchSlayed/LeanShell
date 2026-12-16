@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use leanshell_core::file_search::ActiveSearch;
+use leanshell_core::search::SearchRows;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -287,9 +288,7 @@ pub fn run() -> Result<()> {
             visible: false,
             editor: crate::editor::Editor::default(),
             searcher: Searcher::new(),
-            results: Vec::new(),
-            base_results: Vec::new(),
-            file_results: Vec::new(),
+            results: SearchRows::default(),
             file_query: ActiveSearch::default(),
             selected: 0,
             scroll: 0,
@@ -461,13 +460,8 @@ struct Launcher {
 
     editor: crate::editor::Editor,
     searcher: Searcher,
-    /// What the launcher shows: `base_results` with `file_results` inserted
-    /// before the web search result.
-    results: Vec<ResultItem>,
-    /// Results computed on the UI thread: apps, calculator, URL, command, web search.
-    base_results: Vec<ResultItem>,
-    /// File search results, which arrive later from the file search worker.
-    file_results: Vec<ResultItem>,
+    /// Synchronous launcher results with file hits before the web action.
+    results: SearchRows<ResultItem>,
     /// The file query sent to the worker, if the current query searches files.
     file_query: ActiveSearch,
     selected: usize,
@@ -1566,7 +1560,7 @@ impl Launcher {
         let rows_before = self.window_rows();
         if self.surface.is_some() {
             self.file_query.clear();
-            self.file_results.clear();
+            self.results.clear_files();
             self.update_surface();
             if self.window_rows() != rows_before {
                 self.apply_size();
@@ -1574,19 +1568,24 @@ impl Launcher {
             return;
         }
         if let Some(scope) = &self.scope {
+            let loading;
             let items = match (scope.drill, &self.list) {
-                (Some(_), Some(list)) => list.clone(),
-                (Some(drill), None) => vec![commands::loading(drill)],
-                (None, _) => scope.actions.clone(),
+                (Some(_), Some(list)) => list.as_slice(),
+                (Some(drill), None) => {
+                    loading = commands::loading(drill);
+                    std::slice::from_ref(&loading)
+                }
+                (None, _) => scope.actions.as_slice(),
             };
             let filter = self.editor.text().trim().to_lowercase();
-            self.base_results = items
-                .into_iter()
+            let base = items
+                .iter()
                 .filter(|item| filter.is_empty() || item.title.to_lowercase().contains(&filter))
+                .cloned()
                 .collect();
             self.file_query.clear();
-            self.file_results.clear();
-            self.merge_results();
+            self.results.clear_files();
+            self.set_results(base);
             self.selected = 0;
             self.scroll = 0;
             if self.window_rows() != rows_before {
@@ -1595,11 +1594,11 @@ impl Launcher {
             self.invalidate();
             return;
         }
-        self.base_results = commands::search(self.editor.text(), &self.command_state);
+        let mut base = commands::search(self.editor.text(), &self.command_state);
         if let Some(release) = &self.pending_update {
             let q = self.editor.text().trim().to_ascii_lowercase();
             if q.is_empty() || "update".starts_with(&q) || "upgrade".starts_with(&q) {
-                self.base_results.insert(
+                base.insert(
                     0,
                     ResultItem::new(
                         Kind::Command,
@@ -1612,20 +1611,20 @@ impl Launcher {
                 );
             }
         }
-        self.base_results.extend(commands::open_windows::target_items(
+        base.extend(commands::open_windows::target_items(
             self.editor.text(),
             self.previous_target.as_ref(),
         ));
         let window_query = commands::is_window_query(self.editor.text());
         if !window_query {
-            self.base_results.extend(self.surfaces.search(self.editor.text()));
-            self.base_results.extend(
+            base.extend(self.surfaces.search(self.editor.text()));
+            base.extend(
                 self.searcher
                     .search(self.editor.text(), &self.apps, &self.history, &self.config),
             );
         }
         if let Some(armed) = &self.armed {
-            for item in &mut self.base_results {
+            for item in &mut base {
                 if let Action::Command(command @ Command::Power(power)) = &item.action
                     && command == armed
                 {
@@ -1636,7 +1635,7 @@ impl Launcher {
         }
 
         let scope = if self.config.file_search && !window_query {
-            FileScope::of(self.editor.text(), &self.base_results)
+            FileScope::of(self.editor.text(), &base)
         } else {
             FileScope::None
         };
@@ -1645,6 +1644,7 @@ impl Launcher {
             FileScope::Mixed(query) => (Some(query), MIXED_FILE_RESULTS),
             FileScope::Only(query) => (Some(query), ONLY_FILE_RESULTS),
         };
+        let mut pending = false;
         if let Some(query) = file_query {
             if let Some(request) = self.file_query.begin(
                 query,
@@ -1653,20 +1653,23 @@ impl Launcher {
                 self.config.file_search_everything,
             ) {
                 // Never leave old paths actionable while a newer request is in flight.
-                let was_showing_files = !self.file_results.is_empty();
-                self.file_results.clear();
+                let was_showing_files = self.results.has_files();
+                self.results.clear_files();
                 if !self.file_search.search(request) {
                     self.file_query.clear();
                 } else if was_showing_files || matches!(scope, FileScope::Only(_)) {
-                    self.file_results.push(search::pending_files());
+                    pending = true;
                 }
             }
         } else {
             self.file_query.clear();
-            self.file_results.clear();
+            self.results.clear_files();
         }
 
-        self.merge_results();
+        self.set_results(base);
+        if pending {
+            self.results.replace_files([search::pending_files()]);
+        }
         self.selected = 0;
         self.scroll = 0;
         if self.window_rows() != rows_before {
@@ -1675,21 +1678,14 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// Rebuilds `results` from `base_results` and `file_results`.
-    fn merge_results(&mut self) {
-        let base = std::mem::take(&mut self.base_results);
+    fn set_results(&mut self, base: Vec<ResultItem>) {
         let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
-        self.results = Vec::with_capacity(base.len() + self.file_results.len());
-        self.results.extend(base[..web].iter().cloned());
-        self.results.extend(self.file_results.iter().cloned());
-        self.results.extend(base[web..].iter().cloned());
-        self.base_results = base;
-        if crate::util::perf::hook_on("WISP_CAPTURE")
-            && let Some(rows) = crate::util::perf::hook("WISP_CAPTURE_ROWS")
-            && let Ok(rows) = rows.parse::<usize>()
-        {
-            self.results.truncate(rows);
-        }
+        let limit = if crate::util::perf::hook_on("WISP_CAPTURE") {
+            crate::util::perf::hook("WISP_CAPTURE_ROWS").and_then(|rows| rows.parse().ok())
+        } else {
+            None
+        };
+        self.results.set_base(base, web, limit);
     }
 
     fn drain_file_results(&mut self) {
@@ -1712,8 +1708,7 @@ impl Launcher {
         // Keep the web search result selected only if the user selected it.
         // When it is the first result, the top result stays selected instead.
         let web_selected = self.selected > 0 && self.results.get(self.selected).is_some_and(|r| r.kind == Kind::Web);
-        self.file_results = hits.into_iter().map(search::file_result).collect();
-        self.merge_results();
+        self.results.replace_files(hits.into_iter().map(search::file_result));
         if web_selected {
             self.selected = self.results.iter().position(|r| r.kind == Kind::Web).unwrap_or(0);
         }
@@ -1728,20 +1723,17 @@ impl Launcher {
     fn move_selection(&mut self, delta: isize, wrap: bool) {
         let len = self.results.len() as isize;
         if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
             return;
         }
-        let target = self.selected as isize + delta;
+        let target = (self.selected as isize).saturating_add(delta);
         self.selected = if wrap {
             target.rem_euclid(len)
         } else {
             target.clamp(0, len - 1)
         } as usize;
-        let rows = self.visible_rows();
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + rows {
-            self.scroll = self.selected + 1 - rows;
-        }
+        self.scroll = self.results.scroll_for(self.selected, self.scroll, self.visible_rows());
         self.invalidate();
     }
 
@@ -1802,7 +1794,7 @@ impl Launcher {
         self.hide();
         self.editor.clear();
         self.file_query.clear();
-        self.file_results.clear();
+        self.results.clear_files();
         if let Some(scope) = &mut self.scope {
             scope.query.clear();
         }
@@ -2447,6 +2439,7 @@ impl Launcher {
             query: self.editor.text().to_string(),
         });
         self.editor.clear();
+        self.file_query.clear();
         self.results.clear();
         self.update_surface();
         if self.window_rows() != rows_before {

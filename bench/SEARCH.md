@@ -55,3 +55,11 @@ A paired Rust 1.99.1 Linux check against [the previous matcher](https://github.c
 | 100 filters for `nonesuch`, each over 100 ASCII window titles | 30,100 | 300 |
 
 The window fixture used `Project {i} - editor` and `Tool.exe`; results were empty, so this excludes constructing matching action rows, UI layout and drawing. These aren't end-to-end Windows timings. Run `cargo test --locked -p leanshell-core command::matching` for ranking, case handling and query routing.
+
+## Merging late file results
+
+[SearchRows](../core/src/search/rows.rs) owns one list. It moves the file segment when apps or commands refresh and replaces just that segment when new hits arrive. Opening a surface cancels the active file request immediately.
+
+A Rust 1.99.1 Linux fixture built 20 app actions and a trailing web action, inserted five file hits, then replaced them with twelve. Repeated 100 times, all 300 ordered row sets matched the [previous implementation](https://github.com/GlitchSlayed/LeanShell/commit/9af955bf8bda1f5b4567aeb630135909e292d442), including paths, actions, icon keys and highlights. Counting only calls to allocate or reallocate **during the merge**, the previous code made 45,700 calls. The new one made 100 when the original vector was shrunk to 21 slots, or zero when it already had room for 33. This excludes creating the inputs, provider calls and drawing.
+
+Run `cargo test --locked -p leanshell-core search::rows` for move-only rows, 4,096 mixed updates, display caps and selection visibility. In a headless launcher check with four visible slots, selecting the web row and then removing five intervening hits left the previous list scrolled to row two even though just two rows remained. The updated viewport shows both, with the web row still selected.

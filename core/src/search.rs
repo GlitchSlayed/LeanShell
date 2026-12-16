@@ -1,5 +1,8 @@
 //! Search grammar, matching, ranking, and query parsing.
 
+mod rows;
+pub use rows::SearchRows;
+
 use std::cmp::Reverse;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
