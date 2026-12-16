@@ -312,10 +312,28 @@ pub enum SwitcherHit {
 pub struct SwitcherLayout {
     pub width: f32,
     pub height: f32,
+    /// Absolute identities of the first displayed window and desktop.
+    pub first_window: usize,
+    pub first_desktop: usize,
     pub cards: Vec<DipRect>,
     pub close_buttons: Vec<DipRect>,
     pub desktop_pills: Vec<DipRect>,
     pub tiling_button: Option<DipRect>,
+}
+
+/// Pixel placement and the logical coordinates used for both drawing and input.
+#[derive(Debug, Clone)]
+pub struct SwitcherFrame {
+    pub bounds: WmRect,
+    pub dpi: u32,
+    pub layout: SwitcherLayout,
+}
+
+/// Keep the same window selected when another card to its left disappears.
+pub fn selection_after_close(selected: usize, closed: usize, remaining: usize) -> usize {
+    selected
+        .saturating_sub(usize::from(closed < selected))
+        .min(remaining.saturating_sub(1))
 }
 
 impl SwitcherLayout {
@@ -327,8 +345,77 @@ impl SwitcherLayout {
     pub const CLOSE_SIZE: f32 = 20.0;
     pub const PILL_H: f32 = 26.0;
 
-    /// Computes card, close-button, and Task View header rectangles in DIPs.
+    /// Fit a stable page into the work area, including negative screen origins.
+    /// Only an area smaller than one card needs to scale below the monitor DPI.
+    pub fn for_monitor(
+        work: WmRect,
+        dpi: u32,
+        window_count: usize,
+        selected: usize,
+        desktop_count: usize,
+        current_desktop: usize,
+        task_view: bool,
+    ) -> Option<SwitcherFrame> {
+        let min_width = Self::CARD_W + 2.0 * Self::PAD;
+        let min_height = Self::CARD_H + 2.0 * Self::PAD + Self::header(task_view);
+        let max_scale = (work.width() as f32 / min_width).min(work.height() as f32 / min_height);
+        let dpi = dpi.min((max_scale * 96.0).floor() as u32);
+        if dpi == 0 {
+            return None;
+        }
+        let scale = dpi as f32 / 96.0;
+        // Leave a small gutter where possible, but never drop the only card.
+        let width = (work.width() as f32 / scale - 16.0).floor().max(min_width);
+        let height = (work.height() as f32 / scale - 16.0).floor().max(min_height);
+        let cols = ((width - min_width) / (Self::CARD_W + Self::GAP)).floor().min(4.0) as usize + 1;
+        let rows = ((height - min_height) / (Self::CARD_H + Self::GAP)).floor() as usize + 1;
+        let capacity = cols * rows;
+        let selected = selected.min(window_count.saturating_sub(1));
+        // Base the frame on a complete page to avoid jumping when the last
+        // page is only partially occupied. Do not create hit targets for blanks.
+        let mut layout = Self::grid(
+            window_count.min(capacity),
+            desktop_count,
+            task_view,
+            cols,
+            width.min(460.0),
+        );
+        layout.first_window = (selected / capacity) * capacity;
+        let remaining = window_count - layout.first_window;
+        layout.cards.truncate(remaining);
+        layout.close_buttons.truncate(remaining);
+        layout.reveal_desktop(current_desktop, desktop_count);
+
+        let w = ((layout.width * scale).ceil() as i32).min(work.width());
+        let h = ((layout.height * scale).ceil() as i32).min(work.height());
+        let x = work.left + (work.width() - w) / 2;
+        let y = work.top + (work.height() - h) / 2;
+        Some(SwitcherFrame {
+            bounds: WmRect::new(x, y, x + w, y + h),
+            dpi,
+            layout,
+        })
+    }
+
+    pub fn shows_window(&self, index: usize) -> bool {
+        index >= self.first_window && index - self.first_window < self.cards.len()
+    }
+
+    pub fn reveal_desktop(&mut self, current: usize, count: usize) {
+        let visible = self.desktop_pills.len();
+        self.first_desktop = current.saturating_sub(visible / 2).min(count.saturating_sub(visible));
+    }
+
+    fn header(task_view: bool) -> f32 {
+        if task_view { Self::HEADER_H + 10.0 } else { 0.0 }
+    }
+
+    /// Computes the unpaged DIP geometry for a known number of visible cards.
     pub fn compute(window_count: usize, desktop_count: usize, task_view: bool, max_cols: usize) -> Self {
+        Self::grid(window_count, desktop_count, task_view, max_cols, 460.0)
+    }
+
+    fn grid(window_count: usize, desktop_count: usize, task_view: bool, max_cols: usize, task_width: f32) -> Self {
         let cols = max_cols.clamp(1, 5);
         let grid_cols = window_count.max(1).min(cols);
         let rows = if window_count == 0 {
@@ -337,14 +424,14 @@ impl SwitcherLayout {
             window_count.div_ceil(cols)
         };
         let min_width = if task_view {
-            460.0
+            task_width
         } else {
             Self::CARD_W + 2.0 * Self::PAD
         };
         let grid_w =
             grid_cols as f32 * Self::CARD_W + (grid_cols.saturating_sub(1)) as f32 * Self::GAP + 2.0 * Self::PAD;
         let width = grid_w.max(min_width);
-        let header_offset = if task_view { Self::HEADER_H + 10.0 } else { 0.0 };
+        let header_offset = Self::header(task_view);
         let height =
             2.0 * Self::PAD + header_offset + rows as f32 * Self::CARD_H + (rows.saturating_sub(1)) as f32 * Self::GAP;
 
@@ -396,6 +483,8 @@ impl SwitcherLayout {
         Self {
             width,
             height,
+            first_window: 0,
+            first_desktop: 0,
             cards,
             close_buttons,
             desktop_pills,
@@ -411,13 +500,13 @@ impl SwitcherLayout {
             return SwitcherHit::ToggleTiling;
         }
         if let Some(idx) = self.desktop_pills.iter().position(|r| r.contains(x, y)) {
-            return SwitcherHit::DesktopPill(idx);
+            return SwitcherHit::DesktopPill(self.first_desktop + idx);
         }
         if let Some(idx) = self.close_buttons.iter().position(|r| r.contains(x, y)) {
-            return SwitcherHit::CloseCard(idx);
+            return SwitcherHit::CloseCard(self.first_window + idx);
         }
         if let Some(idx) = self.cards.iter().position(|r| r.contains(x, y)) {
-            return SwitcherHit::Card(idx);
+            return SwitcherHit::Card(self.first_window + idx);
         }
         SwitcherHit::None
     }
@@ -514,6 +603,69 @@ mod tests {
         assert!((ratio - 0.6).abs() < 0.01);
         assert_eq!(infer_master_ratio(work, 10, 50), 0.25);
         assert_eq!(infer_master_ratio(work, 10, 990), 0.75);
+    }
+
+    #[test]
+    fn monitor_pages_keep_selection_and_controls_inside_negative_origin_work_areas() {
+        for (width, height) in [(160, 110), (640, 360), (1366, 728), (3840, 2100)] {
+            let work = WmRect::new(-width - 10, -100, -10, height - 100);
+            for dpi in [96, 120, 144, 192, 240] {
+                for task_view in [false, true] {
+                    for count in [0usize, 1, 5, 35, 100, 1_000] {
+                        for selected in [0, count / 2, count.saturating_sub(1)] {
+                            let frame =
+                                SwitcherLayout::for_monitor(work, dpi, count, selected, 20, 19, task_view).unwrap();
+                            assert!(frame.bounds.left >= work.left && frame.bounds.top >= work.top);
+                            assert!(frame.bounds.right <= work.right && frame.bounds.bottom <= work.bottom);
+                            assert!(frame.dpi > 0 && frame.dpi <= dpi);
+                            let layout = frame.layout;
+                            assert_eq!(layout.shows_window(selected), count != 0);
+                            assert_eq!(layout.cards.len(), layout.close_buttons.len());
+                            assert!(layout.first_window + layout.cards.len() <= count);
+                            for (slot, card) in layout.cards.iter().enumerate() {
+                                assert!(card.left >= 0.0 && card.right <= layout.width);
+                                assert!(card.top >= 0.0 && card.bottom <= layout.height);
+                                let index = layout.first_window + slot;
+                                assert_eq!(
+                                    layout.hit_test(card.left + 5.0, card.top + 5.0),
+                                    SwitcherHit::Card(index)
+                                );
+                                let close = layout.close_buttons[slot];
+                                assert_eq!(layout.hit_test(close.left, close.top), SwitcherHit::CloseCard(index));
+                            }
+                            if task_view {
+                                let last = layout.desktop_pills.last().unwrap();
+                                assert_eq!(layout.hit_test(last.left, last.top), SwitcherHit::DesktopPill(19));
+                                assert!(last.right < layout.tiling_button.unwrap().left);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_page_has_a_stable_size_and_no_phantom_hits() {
+        let work = WmRect::new(0, 0, 1366, 728);
+        let first = SwitcherLayout::for_monitor(work, 144, 100, 0, 20, 0, true).unwrap();
+        let last = SwitcherLayout::for_monitor(work, 144, 100, 99, 20, 19, true).unwrap();
+        assert_eq!(first.bounds, last.bounds);
+        assert_eq!(last.layout.first_window, 96);
+        assert_eq!(last.layout.cards.len(), 4);
+        let empty = first.layout.cards[4];
+        assert_eq!(last.layout.hit_test(empty.left, empty.top), SwitcherHit::None);
+        assert!(SwitcherLayout::for_monitor(WmRect::default(), 96, 3, 0, 1, 0, false).is_none());
+        assert!(SwitcherLayout::for_monitor(work, 0, 3, 0, 1, 0, false).is_none());
+    }
+
+    #[test]
+    fn closing_a_card_preserves_an_unrelated_selection() {
+        assert_eq!(selection_after_close(5, 1, 8), 4);
+        assert_eq!(selection_after_close(5, 7, 8), 5);
+        assert_eq!(selection_after_close(5, 5, 8), 5);
+        assert_eq!(selection_after_close(8, 8, 8), 7);
+        assert_eq!(selection_after_close(0, 0, 0), 0);
     }
 
     #[test]

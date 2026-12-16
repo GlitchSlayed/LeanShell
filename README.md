@@ -32,7 +32,7 @@ These controls apply to a normal session, **not** the preview.
 | `?invoice` | Search files and folders without app results. |
 | `w code` | Find an open window by title without searching files. |
 | `sqrt(2) * 10` | Calculate locally. Press **Enter** to copy the answer. |
-| **Alt+Tab** / **Win+Tab** | Switch windows or open Task View with desktop controls. |
+| **Alt+Tab** / **Win+Tab** | Switch windows or open Task View. Tab and the mouse wheel move across pages when windows outgrow the display. |
 | **Win+Arrow** or drag to an edge | Snap a window. Automatic tiling is optional. |
 
 A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.

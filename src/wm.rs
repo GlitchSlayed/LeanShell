@@ -12,7 +12,7 @@ use std::sync::Arc;
 use leanshell_core::config::{Backdrop, Config};
 use leanshell_core::wm::{
     DipRect, SnapAction, SnapDirection, SnapZone, SwitcherHit, SwitcherLayout, WmRect, compute_tile_rects,
-    detect_mouse_snap_zone, hit_tile_slot, infer_master_ratio, next_keyboard_snap,
+    detect_mouse_snap_zone, hit_tile_slot, infer_master_ratio, next_keyboard_snap, selection_after_close,
 };
 use leanshell_platform_win::{
     MoveSizeHook, ShellChord, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
@@ -334,28 +334,51 @@ impl SwitcherState {
                 self.selected = 0;
             }
             self.hover_hit = SwitcherHit::None;
-        } else if !self.windows.is_empty() {
-            let len = self.windows.len() as isize;
-            self.selected = (self.selected as isize + step).rem_euclid(len) as usize;
+        } else {
+            self.step_selection(step);
+            return;
         }
 
         self.relayout_and_show();
     }
 
+    fn step_selection(&mut self, step: isize) {
+        let len = self.windows.len() as isize;
+        if len == 0 {
+            return;
+        }
+        self.selected = (self.selected as isize + step).rem_euclid(len) as usize;
+        if !self.layout.shows_window(self.selected) {
+            self.relayout_and_show();
+            return;
+        }
+        // SAFETY: On the visible page only the selection changes. The
+        // switcher HWND is still owned by this UI thread.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn relayout_and_show(&mut self) {
         let (_, _, work, dpi) = cursor_monitor_work_rect();
-        self.dpi = dpi;
-        let scale = dpi as f32 / 96.0;
-        let max_cols = (((work.width() as f32 / scale) - 64.0) / (SwitcherLayout::CARD_W + SwitcherLayout::GAP))
-            .floor()
-            .clamp(1.0, 5.0) as usize;
-        self.layout = SwitcherLayout::compute(self.windows.len(), self.desktops.names.len(), self.task_view, max_cols);
-
-        let w = (self.layout.width * scale).ceil() as i32;
-        let h = (self.layout.height * scale).ceil() as i32;
-        let x = work.left + (work.width() - w) / 2;
-        let y = work.top + (work.height() - h) / 2;
-        theme::shape(self.hwnd, w, h, 10.0, dpi);
+        let Some(frame) = SwitcherLayout::for_monitor(
+            work,
+            dpi,
+            self.windows.len(),
+            self.selected,
+            self.desktops.names.len(),
+            self.desktops.current,
+            self.task_view,
+        ) else {
+            self.hide();
+            return;
+        };
+        self.dpi = frame.dpi;
+        self.layout = frame.layout;
+        self.hover_hit = SwitcherHit::None;
+        let (x, y) = (frame.bounds.left, frame.bounds.top);
+        let (w, h) = (frame.bounds.width(), frame.bounds.height());
+        theme::shape(self.hwnd, w, h, 10.0, self.dpi);
         self.visible = true;
         // SAFETY: Positioning, showing, and focusing the switcher overlay window.
         unsafe {
@@ -392,12 +415,11 @@ impl SwitcherState {
         let Some(win) = self.windows.get(index) else {
             return;
         };
-        let target = win.hwnd;
-        let _ = open_windows::close(target);
-        self.windows.remove(index);
-        if self.selected >= self.windows.len() {
-            self.selected = self.windows.len().saturating_sub(1);
+        if open_windows::close(win.hwnd).is_err() {
+            return;
         }
+        self.windows.remove(index);
+        self.selected = selection_after_close(self.selected, index, self.windows.len());
         if !self.task_view && self.windows.is_empty() {
             self.hide();
         } else {
@@ -425,6 +447,8 @@ impl SwitcherState {
                         desktops::switch(right);
                     }
                     self.desktops.current = idx;
+                    self.layout.reveal_desktop(idx, self.desktops.names.len());
+                    self.hover_hit = SwitcherHit::None;
                     // SAFETY: Requesting repaint after switching virtual desktop.
                     unsafe {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -489,7 +513,8 @@ impl SwitcherState {
             theme::paint_background(&target.rt, &target.brush, &self.palette, 10.0);
 
             if self.task_view {
-                for (i, &pill) in self.layout.desktop_pills.iter().enumerate() {
+                for (slot, &pill) in self.layout.desktop_pills.iter().enumerate() {
+                    let i = self.layout.first_desktop + slot;
                     let active = i == self.desktops.current;
                     let hovered = self.hover_hit == SwitcherHit::DesktopPill(i);
                     let fill = if active {
@@ -552,10 +577,9 @@ impl SwitcherState {
                 );
             } else {
                 let raw_rt: ID2D1RenderTarget = windows::core::Interface::cast(&target.rt)?;
-                for (i, win) in self.windows.iter().enumerate() {
-                    let Some(&card) = self.layout.cards.get(i) else {
-                        continue;
-                    };
+                for (slot, &card) in self.layout.cards.iter().enumerate() {
+                    let i = self.layout.first_window + slot;
+                    let Some(win) = self.windows.get(i) else { break };
                     let selected = i == self.selected;
                     let hovered =
                         matches!(self.hover_hit, SwitcherHit::Card(idx) | SwitcherHit::CloseCard(idx) if idx == i);
@@ -629,7 +653,7 @@ impl SwitcherState {
                     );
 
                     // Close [×] button
-                    if let Some(&close) = self.layout.close_buttons.get(i) {
+                    if let Some(&close) = self.layout.close_buttons.get(slot) {
                         if self.hover_hit == SwitcherHit::CloseCard(i) {
                             target.brush.SetColor(&self.palette.row_selected);
                             target
@@ -832,6 +856,17 @@ unsafe extern "system" fn switcher_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
             }
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            SWITCHER_STATE.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && let Some(state) = slot.as_mut()
+                    && state.visible
+                {
+                    state.relayout_and_show();
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             SWITCHER_STATE.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut()
@@ -912,13 +947,7 @@ unsafe extern "system" fn switcher_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     && let Some(state) = slot.as_mut()
                     && !state.windows.is_empty()
                 {
-                    let step = if delta > 0 { -1 } else { 1 };
-                    let len = state.windows.len() as isize;
-                    state.selected = (state.selected as isize + step).rem_euclid(len) as usize;
-                    // SAFETY: Repainting switcher selection after wheel scroll.
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    state.step_selection(-delta.signum() as isize);
                 }
             });
             LRESULT(0)
@@ -944,18 +973,10 @@ unsafe extern "system" fn switcher_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
                             state.click_hit(SwitcherHit::ToggleTiling);
                         }
                         x if ((x == VK_TAB.0 && shift) || x == VK_LEFT.0 || x == VK_UP.0) && len > 0 => {
-                            state.selected = (state.selected as isize - 1).rem_euclid(len) as usize;
-                            // SAFETY: Repainting updated card selection.
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                            state.step_selection(-1);
                         }
                         x if (x == VK_TAB.0 || x == VK_RIGHT.0 || x == VK_DOWN.0) && len > 0 => {
-                            state.selected = (state.selected as isize + 1).rem_euclid(len) as usize;
-                            // SAFETY: Repainting updated card selection.
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                            state.step_selection(1);
                         }
                         _ => {}
                     }
