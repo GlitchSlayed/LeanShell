@@ -30,6 +30,8 @@ Use the monitor's [work rectangle](https://learn.microsoft.com/en-us/windows/win
 
 In a simulated 1,366 × 728 px work area at 150% scaling, the [old layout](https://github.com/GlitchSlayed/LeanShell/commit/79ea9c910302bc46202e1b629eddd421032733ea) requested a 5,202 px tall Task View for 100 windows. The bounded frame is 702 px tall, twelve cards per page, with four actionable window cards on the final page. Four windows still take 402 px. The active twentieth desktop stays visible. These are geometry calculations, **not** a Windows screenshot or paint timing. Reproduce with `cargo test --locked -p leanshell-core wm::tests`; the matrix covers tiny displays, negative origins, mixed scaling, empty states and 1,000 windows.
 
+With 100 distinct uncached executables in this fixture, a counting icon loader saw 12 requests on the first page, none on revisit and four on the last page. Even a failed lookup is cached until the switcher closes or its scale changes. See the `switcher_tests` tests in [src/wm.rs](../src/wm.rs). In a separate synthetic check, encoding 1,000 short labels into a preallocated 512-unit UTF-16 buffer needed no further buffer allocations, compared with 2,000 allocation or reallocation calls for per-label vectors. Neither check measures Windows icon extraction time, DirectWrite work or total process allocations.
+
 On Windows, verify forward and reverse cycling, arrow keys, the mouse wheel, and close controls on later pages. Close a window preceding the selection and verify the selected window stays the same. Change display scale or work area with Task View open and confirm the active card remains reachable.
 
 ## Verification boundaries

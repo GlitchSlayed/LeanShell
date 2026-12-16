@@ -75,17 +75,19 @@ fn rounded_rect(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 fn draw_text(
+    wide: &mut Vec<u16>,
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     format: &IDWriteTextFormat,
     value: &str,
     area: D2D_RECT_F,
 ) {
-    let wide: Vec<u16> = value.encode_utf16().collect();
+    wide.clear();
+    wide.extend(value.encode_utf16());
     // SAFETY: `wide` holds valid UTF-16 text for `DrawText`.
     unsafe {
         rt.DrawText(
-            &wide,
+            wide,
             format,
             &area,
             brush,
@@ -196,6 +198,8 @@ struct D2dTarget {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
+    wide: Vec<u16>,
+    initial: String,
     size: D2D_SIZE_U,
 }
 
@@ -219,7 +223,23 @@ struct SwitcherState {
     backdrop: Backdrop,
     dark: bool,
     tint: Option<Tint>,
-    icons: HashMap<String, Arc<IconPixels>>,
+    // Borrow each window's raw path for lookups during paint. Each visited
+    // executable gets one cached outcome; None remembers a failed lookup.
+    icons: HashMap<String, Option<Arc<IconPixels>>>,
+}
+
+fn prepare_visible_icons(
+    windows: &[open_windows::Window],
+    layout: &SwitcherLayout,
+    icons: &mut HashMap<String, Option<Arc<IconPixels>>>,
+    mut load: impl FnMut(&str) -> Option<IconPixels>,
+) {
+    let visible = windows.iter().skip(layout.first_window).take(layout.cards.len());
+    for window in visible {
+        if !window.exe.is_empty() && !icons.contains_key(&window.exe) {
+            icons.insert(window.exe.clone(), load(&window.exe).map(Arc::new));
+        }
+    }
 }
 
 impl SwitcherState {
@@ -314,14 +334,14 @@ impl SwitcherState {
             self.windows = open_windows::list();
             self.desktops = desktops::read();
             self.icons.clear();
-            let icon_px = ((32.0 * self.dpi as f32 / 96.0).round() as i32).max(24);
-            for w in &self.windows {
-                if let Some(key) = w.icon_key() {
-                    if let Some(cached) = icons.get(&key) {
-                        self.icons.insert(key, cached.clone());
-                    } else if let Some(loaded) = commands::exe_icon(&w.exe, icon_px) {
-                        self.icons.insert(key, Arc::new(loaded));
-                    }
+            // Borrow launcher icons for subsequent pages too, but don't ask
+            // the shell for any missing executable until its page is visible.
+            for window in &self.windows {
+                if !self.icons.contains_key(&window.exe)
+                    && let Some(key) = window.icon_key()
+                    && let Some(cached) = icons.get(&key)
+                {
+                    self.icons.insert(window.exe.clone(), Some(Arc::clone(cached)));
                 }
             }
             if self.windows.is_empty() {
@@ -373,8 +393,18 @@ impl SwitcherState {
             self.hide();
             return;
         };
+        if self.visible && frame.dpi != self.dpi {
+            self.icons.clear();
+            if let Some(target) = &mut self.target {
+                target.bitmaps.clear();
+            }
+        }
         self.dpi = frame.dpi;
         self.layout = frame.layout;
+        let icon_px = ((32.0 * self.dpi as f32 / 96.0).round() as i32).max(24);
+        prepare_visible_icons(&self.windows, &self.layout, &mut self.icons, |path| {
+            commands::exe_icon(path, icon_px)
+        });
         self.hover_hit = SwitcherHit::None;
         let (x, y) = (frame.bounds.left, frame.bounds.top);
         let (w, h) = (frame.bounds.width(), frame.bounds.height());
@@ -396,6 +426,11 @@ impl SwitcherState {
         self.hiding = true;
         self.visible = false;
         self.hover_hit = SwitcherHit::None;
+        self.windows.clear();
+        self.icons.clear();
+        if let Some(target) = &mut self.target {
+            target.bitmaps.clear();
+        }
         // SAFETY: Hiding switcher overlay window cleanly.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -468,6 +503,9 @@ impl SwitcherState {
     }
 
     fn paint(&mut self) -> Result<()> {
+        if !self.visible {
+            return Ok(());
+        }
         // SAFETY: Reading client bounds and painting Direct2D switcher frame.
         unsafe {
             let mut client = RECT::default();
@@ -498,6 +536,10 @@ impl SwitcherState {
                     rt,
                     brush,
                     bitmaps: HashMap::new(),
+                    // A single allocation covers ordinary titles (EnumWindows
+                    // uses a 512-unit buffer) and all subsequent frame labels.
+                    wide: Vec::with_capacity(512),
+                    initial: String::with_capacity(12),
                     size,
                 });
             }
@@ -535,7 +577,14 @@ impl SwitcherState {
                     };
                     target.brush.SetColor(&text_col);
                     let name = self.desktops.names.get(i).map(String::as_str).unwrap_or("Desktop");
-                    draw_text(&target.rt, &target.brush, &self.formats.pill, name, dip_to_d2d(pill));
+                    draw_text(
+                        &mut target.wide,
+                        &target.rt,
+                        &target.brush,
+                        &self.formats.pill,
+                        name,
+                        dip_to_d2d(pill),
+                    );
                 }
 
                 if let Some(btn) = self.layout.tiling_button {
@@ -562,13 +611,21 @@ impl SwitcherState {
                     } else {
                         "Tiling: Off"
                     };
-                    draw_text(&target.rt, &target.brush, &self.formats.pill, label, dip_to_d2d(btn));
+                    draw_text(
+                        &mut target.wide,
+                        &target.rt,
+                        &target.brush,
+                        &self.formats.pill,
+                        label,
+                        dip_to_d2d(btn),
+                    );
                 }
             }
 
             if self.windows.is_empty() {
                 target.brush.SetColor(&self.palette.subtext);
                 draw_text(
+                    &mut target.wide,
                     &target.rt,
                     &target.brush,
                     &self.formats.pill,
@@ -607,9 +664,8 @@ impl SwitcherState {
                         card.top + (SwitcherLayout::CARD_H + 32.0) / 2.0,
                     );
                     let mut drew_icon = false;
-                    if let Some(key) = win.icon_key()
-                        && let Some(px) = self.icons.get(&key)
-                        && let Some(bmp) = crate::render::bitmap(&mut target.bitmaps, &raw_rt, &key, px)
+                    if let Some(Some(px)) = self.icons.get(&win.exe)
+                        && let Some(bmp) = crate::render::bitmap(&mut target.bitmaps, &raw_rt, &win.exe, px)
                     {
                         target
                             .rt
@@ -621,14 +677,22 @@ impl SwitcherState {
                         target
                             .rt
                             .FillRoundedRectangle(&rounded_rect(icon_rect, 6.0), &target.brush);
-                        let initial: String = open_windows::program_name(&win.exe)
+                        let first = open_windows::program_name(&win.exe)
                             .chars()
                             .chain(win.title.chars())
                             .find(|c| !c.is_whitespace())
-                            .map(|c| c.to_uppercase().collect())
-                            .unwrap_or_else(|| "W".into());
+                            .unwrap_or('W');
+                        target.initial.clear();
+                        target.initial.extend(first.to_uppercase());
                         target.brush.SetColor(&self.palette.text);
-                        draw_text(&target.rt, &target.brush, &self.formats.letter, &initial, icon_rect);
+                        draw_text(
+                            &mut target.wide,
+                            &target.rt,
+                            &target.brush,
+                            &self.formats.letter,
+                            &target.initial,
+                            icon_rect,
+                        );
                     }
 
                     // Title & app name
@@ -636,6 +700,7 @@ impl SwitcherState {
                     let text_right = card.right - 28.0;
                     target.brush.SetColor(&self.palette.text);
                     draw_text(
+                        &mut target.wide,
                         &target.rt,
                         &target.brush,
                         &self.formats.title,
@@ -645,6 +710,7 @@ impl SwitcherState {
                     target.brush.SetColor(&self.palette.subtext);
                     let app = open_windows::program_name(&win.exe);
                     draw_text(
+                        &mut target.wide,
                         &target.rt,
                         &target.brush,
                         &self.formats.subtitle,
@@ -663,11 +729,26 @@ impl SwitcherState {
                         } else {
                             target.brush.SetColor(&self.palette.subtext);
                         }
-                        draw_text(&target.rt, &target.brush, &self.formats.close, "×", dip_to_d2d(close));
+                        draw_text(
+                            &mut target.wide,
+                            &target.rt,
+                            &target.brush,
+                            &self.formats.close,
+                            "×",
+                            dip_to_d2d(close),
+                        );
                     }
                 }
             }
 
+            if let Some((track, marker)) = self.layout.page_indicator(self.windows.len()) {
+                for (rect, color) in [(track, self.palette.tile), (marker, self.palette.accent)] {
+                    target.brush.SetColor(&color);
+                    target
+                        .rt
+                        .FillRoundedRectangle(&rounded_rect(dip_to_d2d(rect), 1.5), &target.brush);
+                }
+            }
             let ended = target.rt.EndDraw(None, None);
             if ended.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
                 self.target = None;
@@ -1610,5 +1691,73 @@ impl WindowManager {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod switcher_tests {
+    use super::*;
+
+    fn layout(index: usize) -> SwitcherLayout {
+        SwitcherLayout::for_monitor(WmRect::new(0, 0, 1366, 728), 144, 100, index, 20, 19, true)
+            .unwrap()
+            .layout
+    }
+
+    #[test]
+    fn switcher_extracts_only_the_visible_page_once() {
+        let windows: Vec<_> = (0..100)
+            .map(|i| open_windows::Window {
+                hwnd: i,
+                title: String::new(),
+                exe: i.to_string(),
+            })
+            .collect();
+        let mut icons = HashMap::new();
+        let mut attempts = Vec::new();
+        for (index, expected) in [(0, 12), (11, 12), (99, 16), (0, 16)] {
+            prepare_visible_icons(&windows, &layout(index), &mut icons, |path| {
+                attempts.push(path.to_owned());
+                Some(IconPixels {
+                    width: 1,
+                    height: 1,
+                    bgra: vec![0; 4],
+                })
+            });
+            assert_eq!(attempts.len(), expected);
+        }
+        assert_eq!(
+            attempts,
+            (0..12).chain(96..100).map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+        assert!(icons.values().all(Option::is_some));
+    }
+
+    #[test]
+    fn switcher_skips_unknown_and_cached_paths_and_remembers_misses() {
+        let windows = ["", "missing", "cached", "missing"].map(|path| open_windows::Window {
+            hwnd: 0,
+            title: String::new(),
+            exe: path.to_owned(),
+        });
+        let mut icons = HashMap::from([(
+            "cached".to_owned(),
+            Some(Arc::new(IconPixels {
+                width: 1,
+                height: 1,
+                bgra: vec![0; 4],
+            })),
+        )]);
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            prepare_visible_icons(&windows, &layout(0), &mut icons, |path| {
+                attempts.push(path.to_owned());
+                None
+            });
+        }
+        assert_eq!(attempts, ["missing"]);
+        assert_eq!(icons.len(), 2);
+        assert!(icons["cached"].is_some());
+        assert!(icons["missing"].is_none());
     }
 }

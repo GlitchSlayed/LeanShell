@@ -315,6 +315,8 @@ pub struct SwitcherLayout {
     /// Absolute identities of the first displayed window and desktop.
     pub first_window: usize,
     pub first_desktop: usize,
+    /// Number of cards on a full page; unchanged on a partial final page.
+    page_size: usize,
     pub cards: Vec<DipRect>,
     pub close_buttons: Vec<DipRect>,
     pub desktop_pills: Vec<DipRect>,
@@ -395,6 +397,23 @@ impl SwitcherLayout {
             dpi,
             layout,
         })
+    }
+
+    /// A small page marker lives entirely in the bottom padding. It is not
+    /// an interactive control, and its width stays constant on the last page.
+    pub fn page_indicator(&self, total: usize) -> Option<(DipRect, DipRect)> {
+        if self.page_size == 0 || total <= self.page_size {
+            return None;
+        }
+        let pages = total.div_ceil(self.page_size);
+        let page = (self.first_window / self.page_size).min(pages - 1);
+        let track_width = 120.0;
+        let left = (self.width - track_width) * 0.5;
+        let top = self.height - Self::PAD * 0.5 - 1.5;
+        let track = DipRect::new(left, top, left + track_width, top + 3.0);
+        let width = (track_width / pages as f32).max(8.0);
+        let x = left + (track_width - width) * page as f32 / (pages - 1) as f32;
+        Some((track, DipRect::new(x, top, x + width, top + 3.0)))
     }
 
     pub fn shows_window(&self, index: usize) -> bool {
@@ -485,6 +504,7 @@ impl SwitcherLayout {
             height,
             first_window: 0,
             first_desktop: 0,
+            page_size: window_count,
             cards,
             close_buttons,
             desktop_pills,
@@ -653,6 +673,15 @@ mod tests {
         assert_eq!(first.bounds, last.bounds);
         assert_eq!(last.layout.first_window, 96);
         assert_eq!(last.layout.cards.len(), 4);
+        let (track, first_marker) = first.layout.page_indicator(100).unwrap();
+        let (last_track, last_marker) = last.layout.page_indicator(100).unwrap();
+        assert_eq!(track, last_track);
+        assert_eq!(track.left, first_marker.left);
+        assert!((track.right - last_marker.right).abs() < 0.001);
+        assert!(track.top > first.layout.cards.last().unwrap().bottom);
+        assert!(track.bottom < first.layout.height);
+        assert_eq!(first.layout.hit_test(track.left, track.top), SwitcherHit::None);
+        assert!(first.layout.page_indicator(12).is_none());
         let empty = first.layout.cards[4];
         assert_eq!(last.layout.hit_test(empty.left, empty.top), SwitcherHit::None);
         assert!(SwitcherLayout::for_monitor(WmRect::default(), 96, 3, 0, 1, 0, false).is_none());
