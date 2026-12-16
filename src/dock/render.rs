@@ -118,6 +118,8 @@ pub struct Renderer {
     format_scale: f32,
     target: Option<Target>,
     shared_target: Option<Target>,
+    /// Reused by DirectWrite measurement and the popup paint pass.
+    label_units: Vec<u16>,
 }
 
 pub struct Frame<'a> {
@@ -249,12 +251,13 @@ impl Renderer {
             format_scale: 1.0,
             target: None,
             shared_target: None,
+            label_units: Vec::new(),
         })
     }
 
     pub fn draw(&mut self, hwnd: HWND, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
-        self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
+        self.paint(hwnd, frame.dpi, frame.palette, |target, formats, _| {
             background(target, frame.palette, frame.layout_scale);
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
@@ -293,17 +296,19 @@ impl Renderer {
     }
 
     pub fn draw_flyout(&mut self, hwnd: HWND, frame: &FlyoutFrame) -> Result<()> {
-        self.paint(hwnd, frame.dpi, frame.palette, |target, _| draw_flyout(target, frame))
+        self.paint(hwnd, frame.dpi, frame.palette, |target, _, _| {
+            draw_flyout(target, frame)
+        })
     }
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
-        self.paint(hwnd, dpi, palette, |target, formats| {
+        self.paint(hwnd, dpi, palette, |target, formats, units| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             unsafe { target.brush.SetColor(&palette.text) };
-            text(
-                &target.rt,
-                &target.brush,
+            popup_label(
+                target,
+                units,
                 &formats.tip,
                 tip,
                 rect(TIP_PAD.0, TIP_PAD.1, size.width - TIP_PAD.0, size.height),
@@ -313,10 +318,13 @@ impl Renderer {
     }
 
     /// A tooltip's window size in DIPs, wrapping past `max` DIPs of text.
-    pub fn measure_tip(&self, tip: &str, max: f32) -> Result<(f32, f32)> {
-        let wide: Vec<u16> = tip.encode_utf16().collect();
+    pub fn measure_tip(&mut self, tip: &str, max: f32) -> Result<(f32, f32)> {
+        leanshell_render::text::encode_label(&mut self.label_units, tip);
         unsafe {
-            let layout = self.shared.dw.CreateTextLayout(&wide, &self.formats.tip, max, 1000.0)?;
+            let layout = self
+                .shared
+                .dw
+                .CreateTextLayout(&self.label_units, &self.formats.tip, max, 1000.0)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             Ok((
@@ -335,7 +343,7 @@ impl Renderer {
         rows: &[String],
         hover: Option<usize>,
     ) -> Result<()> {
-        self.paint(hwnd, dpi, palette, |target, formats| {
+        self.paint(hwnd, dpi, palette, |target, formats, units| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             for (index, row) in rows.iter().enumerate() {
@@ -353,10 +361,11 @@ impl Renderer {
                     }
                 }
                 unsafe { target.brush.SetColor(&palette.text) };
-                let wide: Vec<u16> = row.encode_utf16().collect();
+                leanshell_render::text::encode_label(units, row);
+                // SAFETY: DrawText reads the encoded row synchronously while units is borrowed.
                 unsafe {
                     target.rt.DrawText(
-                        &wide,
+                        units,
                         &formats.row,
                         &line,
                         &target.brush,
@@ -370,15 +379,17 @@ impl Renderer {
     }
 
     /// The window list's window size in DIPs.
-    pub fn measure_windows(&self, rows: &[String]) -> Result<(f32, f32)> {
+    pub fn measure_windows(&mut self, rows: &[String]) -> Result<(f32, f32)> {
         let mut width = 0.0f32;
         for row in rows {
-            let wide: Vec<u16> = row.encode_utf16().collect();
+            leanshell_render::text::encode_label(&mut self.label_units, row);
             unsafe {
-                let layout = self
-                    .shared
-                    .dw
-                    .CreateTextLayout(&wide, &self.formats.row, logic::LIST_TEXT_MAX, 1000.0)?;
+                let layout = self.shared.dw.CreateTextLayout(
+                    &self.label_units,
+                    &self.formats.row,
+                    logic::LIST_TEXT_MAX,
+                    1000.0,
+                )?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 layout.GetMetrics(&mut metrics)?;
                 width = width.max(metrics.widthIncludingTrailingWhitespace);
@@ -399,7 +410,7 @@ impl Renderer {
         (current, count): (usize, usize),
         name: &str,
     ) -> Result<()> {
-        self.paint(hwnd, dpi, palette, |target, formats| {
+        self.paint(hwnd, dpi, palette, |target, formats, units| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             let middle = size.height / 2.0;
@@ -430,9 +441,9 @@ impl Renderer {
             }
             unsafe { target.brush.SetColor(&palette.text) };
             let left = x - DESKTOP_GAP + DESKTOP_LABEL_GAP;
-            text(
-                &target.rt,
-                &target.brush,
+            popup_label(
+                target,
+                units,
                 &formats.tip,
                 name,
                 rect(left, TIP_PAD.1, size.width, size.height),
@@ -442,7 +453,7 @@ impl Renderer {
     }
 
     /// The desktop pill's window size in DIPs.
-    pub fn measure_desktops(&self, count: usize, name: &str) -> Result<(f32, f32)> {
+    pub fn measure_desktops(&mut self, count: usize, name: &str) -> Result<(f32, f32)> {
         let (label, height) = self.measure_tip(name, 1000.0)?;
         let dots = count as f32 * (DESKTOP_DOT + DESKTOP_GAP) - DESKTOP_GAP + DESKTOP_DOT_CURRENT - DESKTOP_DOT;
         let label = label - 2.0 * TIP_PAD.0;
@@ -458,7 +469,7 @@ impl Renderer {
         percent: u32,
         muted: bool,
     ) -> Result<()> {
-        self.paint(hwnd, dpi, palette, |target, formats| {
+        self.paint(hwnd, dpi, palette, |target, formats, _| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             let pct = percent.min(100);
@@ -527,7 +538,7 @@ impl Renderer {
         hwnd: HWND,
         dpi: u32,
         palette: &Palette,
-        f: impl FnOnce(&mut Target, &Formats) -> Result<()>,
+        f: impl FnOnce(&mut Target, &Formats, &mut Vec<u16>) -> Result<()>,
     ) -> Result<()> {
         unsafe {
             let mut client = RECT::default();
@@ -572,7 +583,7 @@ impl Renderer {
             }
             target.rt.SetDpi(dpi as f32, dpi as f32);
             target.rt.BeginDraw();
-            let drawn = f(target, &self.formats);
+            let drawn = f(target, &self.formats, &mut self.label_units);
             let ended = target.rt.EndDraw(None, None);
             let result = drawn.and(ended);
             if result.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
@@ -903,6 +914,21 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         // for every app a user has scrolled past during the session.
         target.bitmaps.retain(|_, cached| std::mem::take(&mut cached.visible));
         Ok(())
+    }
+}
+
+fn popup_label(target: &Target, units: &mut Vec<u16>, format: &IDWriteTextFormat, value: &str, area: D2D_RECT_F) {
+    leanshell_render::text::encode_label(units, value);
+    // SAFETY: DrawText reads the encoded label during this call.
+    unsafe {
+        target.rt.DrawText(
+            units,
+            format,
+            &area,
+            &target.brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
 }
 

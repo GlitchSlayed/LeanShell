@@ -1061,22 +1061,24 @@ impl State {
             }
         }
         // A slot may now belong to another app, or contain different windows.
+        let previous_items = std::mem::take(&mut self.items);
         let previous = self
             .windows_slot
-            .and_then(|slot| self.item_at(slot))
-            .map(|item| (item.app.id.clone(), item.app.name.clone(), item.windows.clone()));
-        self.items = logic::stable_order(std::mem::take(&mut self.items), items, |old, new| {
+            .and_then(|slot| slot.checked_sub(1))
+            .and_then(|i| previous_items.get(i + self.scroll));
+        self.items = logic::stable_order(&previous_items, items, |old, new| {
             old.app.id.eq_ignore_ascii_case(&new.app.id)
         });
         self.order_pins();
         if let Some(slot) = self.windows_slot
             && self.item_at(slot).is_none_or(|item| {
                 !logic::show_window_list(self.window_list_mode, item.windows.len())
-                    || previous.as_ref().is_none_or(|(id, name, windows)| {
-                        !id.eq_ignore_ascii_case(&item.app.id)
-                            || *name != item.app.name
-                            || windows.len() != item.windows.len()
-                            || windows
+                    || previous.is_none_or(|prior| {
+                        !prior.app.id.eq_ignore_ascii_case(&item.app.id)
+                            || prior.app.name != item.app.name
+                            || prior.windows.len() != item.windows.len()
+                            || prior
+                                .windows
                                 .iter()
                                 .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))
                     })
@@ -1084,6 +1086,7 @@ impl State {
         {
             self.hide_windows();
         }
+        drop(previous_items);
         self.place();
         if self.suspended {
             return;

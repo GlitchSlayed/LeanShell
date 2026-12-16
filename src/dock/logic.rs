@@ -529,11 +529,11 @@ pub fn wheel_desktop(travel: i32, delta: i32) -> (Option<bool>, i32) {
 /// Keeps items in the order they first appeared. The window list arrives in
 /// z-order, which changes whenever an app is focused; following it directly
 /// made a clicked icon jump to another place in the dock.
-pub fn stable_order<T>(previous: Vec<T>, current: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+pub fn stable_order<T>(previous: &[T], current: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
     let mut current = current;
     let mut ordered = Vec::with_capacity(current.len());
     for old in previous {
-        if let Some(at) = current.iter().position(|new| same(&old, new)) {
+        if let Some(at) = current.iter().position(|new| same(old, new)) {
             ordered.push(current.remove(at));
         }
     }
@@ -865,9 +865,9 @@ mod tests {
         let previous = vec!["a", "b", "c"];
         // Focusing c makes it first in z-order; it must stay third.
         let current = vec!["c", "a", "d", "b"];
-        assert_eq!(stable_order(previous, current, |a, b| a == b), ["a", "b", "c", "d"]);
+        assert_eq!(stable_order(&previous, current, |a, b| a == b), ["a", "b", "c", "d"]);
         // Closed apps drop out and leaving ones keep their relative order.
-        assert_eq!(stable_order(vec!["a", "b"], vec!["b", "c"], |a, b| a == b), ["b", "c"]);
+        assert_eq!(stable_order(&["a", "b"], vec!["b", "c"], |a, b| a == b), ["b", "c"]);
     }
     #[test]
     fn matches_full_paths_and_store_ids() {
