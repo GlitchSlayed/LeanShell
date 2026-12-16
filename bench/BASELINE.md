@@ -30,6 +30,8 @@ Reproduce with `cargo build --locked --target x86_64-pc-windows-gnu --release -p
 
 At the [incremental dock checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/03fb693769f3eb25c71c20549d633cee23792721), the same build produced a 2,700,288-byte shell, 1,393,538-byte Settings app and 3,011,028-byte setup executable. The 3 MB ceiling is for the shell, not the installer that embeds both programs. The setup archive contained both matching executables, the README and the license. No binaries were run for this size check.
 
+The [calendar and icon checkpoint](https://github.com/GlitchSlayed/LeanShell/commit/a8e544b8f302d8933f18b785d7a33dfcb3df45c1) produced a 2,743,808-byte shell, 1,393,550-byte Settings app and 3,034,592-byte installer. All three had Windows resource sections. The four embedded setup entries matched the build outputs and source documents byte for byte. This checks packaging only, not installation or execution.
+
 ## Reference Hardware Baseline (Wisp 0.2.0 Reference)
 - **CPU:** 12th Gen Intel(R) Core(TM) i5-12500H
 - **Memory:** 16 GB RAM
