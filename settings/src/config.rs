@@ -1,6 +1,6 @@
 //! Read the latest config before each edit, then replace it atomically.
 
-use std::{io::Write, path::PathBuf};
+use std::{cell::OnceCell, io::Write, path::PathBuf};
 
 use toml_edit::{DocumentMut, Item, Value};
 
@@ -51,11 +51,51 @@ impl Default for Config {
     }
 }
 
+/// The normal, complete config needs neither fallback. Parse each at most
+/// once per edit, without retaining TOML documents between user actions.
+#[derive(Default)]
+struct Fallbacks {
+    defaults: OnceCell<DocumentMut>,
+    missing: OnceCell<DocumentMut>,
+}
+
+impl Fallbacks {
+    fn get<'a>(&'a self, doc: &'a DocumentMut, key: &str) -> &'a Item {
+        // Match the shell's legacy key only when the new key is absent.
+        doc.get(key)
+            .or_else(|| {
+                if key == "claim_win_key" {
+                    doc.get("win_key")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.missing
+                    .get_or_init(|| MISSING_KEYS.parse().expect("valid missing keys"))
+                    .get(key)
+            })
+            .unwrap_or_else(|| {
+                &self
+                    .defaults
+                    .get_or_init(|| DEFAULT_CONFIG.parse().expect("valid default config"))[key]
+            })
+    }
+}
+
+fn unsigned(item: &Item, key: &str) -> Result<i64, String> {
+    item.as_integer()
+        .filter(|n| u32::try_from(*n).is_ok())
+        .ok_or_else(|| format!("{key} must be a non-negative 32-bit whole number."))
+}
+
 impl Config {
     fn from_document(doc: &DocumentMut) -> Result<Self, String> {
-        let defaults: DocumentMut = DEFAULT_CONFIG.parse().expect("valid default config");
-        let missing: DocumentMut = MISSING_KEYS.parse().expect("valid missing keys");
-        let get = |key: &str| doc.get(key).or_else(|| missing.get(key)).unwrap_or(&defaults[key]);
+        Self::read(doc, &Fallbacks::default())
+    }
+
+    fn read(doc: &DocumentMut, fallbacks: &Fallbacks) -> Result<Self, String> {
+        let get = |key: &str| fallbacks.get(doc, key);
         let string = |key: &str| {
             get(key)
                 .as_str()
@@ -71,45 +111,45 @@ impl Config {
         choice(&theme, &["system", "dark", "light"], "theme")?;
         let backdrop = string("backdrop")?;
         choice(&backdrop, &["acrylic", "mica", "solid"], "backdrop")?;
-        let position = string("position")?;
+        let mut position = string("position")?;
+        if position == "top" {
+            "center".clone_into(&mut position);
+        }
         choice(&position, &["center", "bottom"], "position")?;
         let window_list = string("window_list")?;
         choice(&window_list, &["always", "multiple", "off"], "window_list")?;
-        let display_mode = string("display_mode").unwrap_or_else(|_| "dock".into());
+        let display_mode = string("display_mode")?;
         choice(&display_mode, &["dock", "panel", "center"], "display_mode")?;
-        let panel_edge = string("panel_edge").unwrap_or_else(|_| "bottom".into());
+        let panel_edge = string("panel_edge")?;
         choice(&panel_edge, &["bottom", "top", "left", "right"], "panel_edge")?;
-        let panel_align = string("panel_align").unwrap_or_else(|_| "center".into());
+        let panel_align = string("panel_align")?;
         choice(&panel_align, &["center", "left"], "panel_align")?;
-        let raw_shell_mode = string("shell_mode").unwrap_or_else(|_| "exclusive".into());
-        let shell_mode = if raw_shell_mode == "companion" {
-            "exclusive".to_string()
-        } else {
-            raw_shell_mode
-        };
+        // Legacy companion values parse as exclusive in the shell, never as preview.
+        let mut shell_mode = string("shell_mode")?;
+        shell_mode.make_ascii_lowercase();
+        if shell_mode == "companion" {
+            "exclusive".clone_into(&mut shell_mode);
+        }
         choice(&shell_mode, &["exclusive"], "shell_mode")?;
-        let watchdog = boolean("watchdog").unwrap_or(true);
-        let claim_win_key = boolean("claim_win_key").unwrap_or(true);
-        let neuter_shell_hosts = boolean("neuter_shell_hosts").unwrap_or(true);
-        let auto_reap_explorer = boolean("auto_reap_explorer").unwrap_or(true);
-        let claim_shell_chords = boolean("claim_shell_chords").unwrap_or(true);
-        let wm_enabled = boolean("wm_enabled").unwrap_or(true);
-        let wm_tiling = boolean("wm_tiling").unwrap_or(false);
-        let wm_gap = get("wm_gap")
-            .as_integer()
-            .filter(|value| *value >= 0)
-            .ok_or("wm_gap must be a non-negative whole number of DIP.")?
-            .clamp(0, 32);
-        let wm_borders = boolean("wm_borders").unwrap_or(true);
-        let wm_border_color = string("wm_border_color").unwrap_or_else(|_| "#0891B2".into());
+        let watchdog = boolean("watchdog")?;
+        let claim_win_key = boolean("claim_win_key")?;
+        let neuter_shell_hosts = boolean("neuter_shell_hosts")?;
+        let auto_reap_explorer = boolean("auto_reap_explorer")?;
+        let claim_shell_chords = boolean("claim_shell_chords")?;
+        let wm_enabled = boolean("wm_enabled")?;
+        let wm_tiling = boolean("wm_tiling")?;
+        let wm_gap = unsigned(get("wm_gap"), "wm_gap")?.min(32);
+        // Optional advanced setting without a control. A malformed value
+        // still prevents the shell from loading the file.
+        if let Some(item) = doc.get("panel_thickness") {
+            unsigned(item, "panel_thickness")?;
+        }
+        let wm_borders = boolean("wm_borders")?;
+        let wm_border_color = string("wm_border_color")?;
         validate_color(&wm_border_color)?;
-        let auto_update = string("auto_update").unwrap_or_else(|_| "auto".into());
+        let auto_update = string("auto_update")?;
         choice(&auto_update, &["auto", "notify", "off"], "auto_update")?;
-        let update_check_hours = get("update_check_hours")
-            .as_integer()
-            .filter(|value| *value >= 1)
-            .ok_or("update_check_hours must be a positive whole number of hours.")?
-            .clamp(1, 168);
+        let update_check_hours = unsigned(get("update_check_hours"), "update_check_hours")?.clamp(1, 168);
         let dock_icon_size = get("dock_icon_size")
             .as_integer()
             .filter(|value| *value >= 0)
@@ -143,7 +183,7 @@ impl Config {
             search_url: string("search_url")?,
             file_search: boolean("file_search")?,
             file_search_exclude,
-            file_search_everything: boolean("file_search_everything").unwrap_or(true),
+            file_search_everything: boolean("file_search_everything")?,
             position,
             dock: boolean("dock")?,
             dock_autohide: boolean("dock_autohide")?,
@@ -212,18 +252,22 @@ impl Store {
         Self { path }
     }
 
-    fn document(&self) -> Result<DocumentMut, String> {
+    fn document(&self) -> Result<Option<DocumentMut>, String> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("Cannot read config.toml: {error}")),
         };
         text.parse()
+            .map(Some)
             .map_err(|error| format!("Cannot parse config.toml: {error}"))
     }
 
     pub fn load(&self) -> Result<Config, String> {
-        Config::from_document(&self.document()?)
+        match self.document()? {
+            Some(doc) => Config::from_document(&doc),
+            None => Ok(Config::default()),
+        }
     }
 
     /// Create the default file only when no config exists.
@@ -246,10 +290,16 @@ impl Store {
 
     pub fn set(&self, key: &str, mut value: Value) -> Result<Config, String> {
         validate_edit(key, &value)?;
-        let mut doc = self.document()?;
-        // Refuse to replace a config whose existing fields have invalid types.
-        Config::from_document(&doc)?;
+        let existing = self.document()?;
+        let saved = existing.is_some();
+        let mut doc = existing.unwrap_or_else(|| DEFAULT_CONFIG.parse().expect("valid default config"));
+        let fallbacks = Fallbacks::default();
+        // Validate the latest contents even if the control appears unchanged.
+        let current = Config::read(&doc, &fallbacks)?;
         if let Some(old) = doc.get(key).and_then(Item::as_value) {
+            if saved && same_scalar(old, &value) {
+                return Ok(current);
+            }
             if let (Some(previous), Some(next)) = (old.as_array(), value.as_array_mut()) {
                 // Keep comments and quoting on folder names that remain in the list.
                 for entry in next.iter_mut() {
@@ -263,7 +313,7 @@ impl Store {
             *value.decor_mut() = old.decor().clone();
         }
         doc[key] = Item::Value(value);
-        let config = Config::from_document(&doc)?;
+        let config = Config::read(&doc, &fallbacks)?;
         let parent = self.path.parent().ok_or("The config path has no folder.")?;
         std::fs::create_dir_all(parent).map_err(|error| format!("Cannot create the config folder: {error}"))?;
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
@@ -274,6 +324,17 @@ impl Store {
         file.persist(&self.path)
             .map_err(|error| format!("Cannot replace config.toml: {}", error.error))?;
         Ok(config)
+    }
+}
+
+/// Comparing values rather than their encoding avoids rewriting quotes,
+/// comments or integer separators just to re-select an existing preset.
+fn same_scalar(old: &Value, next: &Value) -> bool {
+    match next {
+        Value::String(s) => old.as_str() == Some(s.value()),
+        Value::Integer(i) => old.as_integer() == Some(*i.value()),
+        Value::Boolean(b) => old.as_bool() == Some(*b.value()),
+        _ => false,
     }
 }
 
@@ -420,6 +481,94 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.wm_enabled);
+    }
+
+    #[test]
+    fn old_keys_match_shell_precedence_and_survive_unrelated_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        for (keys, expected) in [
+            ("win_key = false", false),
+            ("win_key = false\nclaim_win_key = true", true),
+            ("claim_win_key = false\nwin_key = true", false),
+            ("claim_win_key = false\nwin_key = 'obsolete'", false),
+        ] {
+            let text = format!("{keys}\nposition = 'top'\nshell_mode = 'Companion'\nupdate_check_hours = 0\n");
+            std::fs::write(&store.path, &text).unwrap();
+            let (shell, _) = leanshell_core::Config::read_from_path(&store.path).unwrap();
+            let settings = store.load().unwrap();
+            assert_eq!(settings.claim_win_key, expected);
+            assert_eq!(settings.claim_win_key, shell.claim_win_key);
+            assert_eq!(shell.position, leanshell_core::Position::Center);
+            assert_eq!(settings.position, "center");
+            assert_eq!(shell.shell_mode, leanshell_core::ShellMode::Exclusive);
+            assert_eq!(settings.shell_mode, "exclusive");
+            assert_eq!(settings.update_check_hours, i64::from(shell.update_check_hours));
+            assert_eq!(settings.update_check_hours, 1);
+            let changed = store.set("show_recent", false.into()).unwrap();
+            assert_eq!(changed.claim_win_key, expected);
+            assert!(std::fs::read_to_string(&store.path).unwrap().starts_with(&text));
+        }
+    }
+
+    #[test]
+    fn typed_shell_fields_must_not_fall_back_on_invalid_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        for bad in [
+            "display_mode = false",
+            "panel_edge = 5",
+            "panel_align = 0",
+            "shell_mode = true",
+            "watchdog = 0",
+            "claim_win_key = 1",
+            "win_key = []",
+            "neuter_shell_hosts = 0",
+            "auto_reap_explorer = 0",
+            "claim_shell_chords = 'false'",
+            "wm_enabled = 1",
+            "wm_tiling = 1",
+            "wm_borders = 1",
+            "wm_border_color = 42",
+            "auto_update = false",
+            "file_search_everything = 'true'",
+            "wm_gap = 4294967296",
+            "update_check_hours = 4294967296",
+            "panel_thickness = -1",
+            "panel_thickness = 'wide'",
+        ] {
+            let text = format!("# keep\n{bad}\nshow_recent = true\n");
+            assert!(leanshell_core::Config::parse(&text).is_err(), "{bad}");
+            std::fs::write(&store.path, &text).unwrap();
+            assert!(store.load().is_err(), "{bad}");
+            // Neither an actual change nor an exact re-selection may
+            // replace a file that the shell cannot load.
+            for value in [false, true] {
+                assert!(store.set("show_recent", value.into()).is_err(), "{bad}");
+                assert_eq!(std::fs::read_to_string(&store.path).unwrap(), text);
+            }
+        }
+    }
+
+    #[test]
+    fn reselecting_a_saved_scalar_preserves_its_original_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        // An explicit first save should still create a missing document.
+        store.set("theme", "system".into()).unwrap();
+        assert!(store.path.is_file());
+        let text = "# hand edited\ntheme = 'dark' # keep\nmax_results = 1_0\nshow_recent = true";
+        std::fs::write(&store.path, text).unwrap();
+        for (key, value) in [
+            ("theme", "dark".into()),
+            ("max_results", 10.into()),
+            ("show_recent", true.into()),
+        ] {
+            let config = store.set(key, value).unwrap();
+            assert_eq!(config.theme, "dark");
+            assert_eq!(config.max_results, 10);
+            assert_eq!(std::fs::read_to_string(&store.path).unwrap(), text);
+        }
     }
 
     #[test]
