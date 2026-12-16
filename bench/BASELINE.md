@@ -1,6 +1,6 @@
 # LeanShell Baseline Metrics
 
-This document records the upstream Wisp performance baselines and LeanShell budget ceilings established in **Phase 0**.
+The first table records **Phase 0** targets and historical Wisp reference values, not current LeanShell runtime results. The artifact and headless checks below measure different things. Confirm idle cost and latency on Windows before publishing runtime claims.
 
 ## Performance Budgets & Baselines
 
@@ -42,3 +42,13 @@ The [calendar and icon checkpoint](https://github.com/GlitchSlayed/LeanShell/com
 - **Host:** Fedora Linux 45 Workstation, Intel Core i7-1360P, 32 GB RAM, KVM
 - **Guest VM:** Windows 11 Pro (build 26100.9457), 4 vCPUs, 8 GB RAM, VirtIO graphics (2560×1600)
 - **Base Snapshot:** `clean-install`
+
+## Settings layout check · 2026-12-16
+
+A headless Linux check compared the [keyboard-focus revision](https://github.com/GlitchSlayed/LeanShell/commit/f8000072080d6b48b72de79cf70ae0a4b327351e) with [reusable label buffers](https://github.com/GlitchSlayed/LeanShell/commit/ed6175145a1002b75723881dca236dc36ca554f1). The standalone x64 GNU release build of Settings went from 1,404,834 to 1,409,192 bytes (+4,358). It now uses the workspace's existing text helpers, without adding any third-party dependencies.
+
+The development fixture used Rust 1.99.1, one test thread, the Settings page and onboarding layout functions, and no-op drawing calls at 920 × 520 logical units. It drew all six pages and three onboarding steps, warming each once, then repeating each 100 times. The search fixture included two extra folder names and a draft with accented and supplementary characters. Labels and rectangles matched across 290 text calls, excluding the former trailing NUL.
+
+Counting calls to the Rust allocator and reallocator during those 900 warmed layouts gave **73,000 before and 0 after**. The new path retains capacity for the largest label seen. This does not measure all allocations in Settings: it excludes window creation, first-use growth, actual DirectWrite, graphics drivers, input and configuration I/O. It is not evidence of a Windows CPU, memory or frame-rate improvement.
+
+Run `cargo test --locked -p leanshell-render text::` and `cargo test --locked -p leanshell-core viewport::` for the reusable helpers. These unit tests do not rerun the allocation experiment. See the [native Settings checklist](../docs/vm-testing.md#native-settings-not-part-of-the-preview) for the Windows checks.

@@ -2,9 +2,11 @@
 
 This document records the empirical measurements, performance budgets, and architectural trade-offs evaluated in **Phase 5**, which led to dropping Slint completely and consolidating the entire LeanShell workspace (`leanshell.exe` and `leanshell-settings.exe`) on **100% native Win32 + Direct2D**.
 
-## Executive Summary
+## Scope
 
-- **Native Win32 + Direct2D (`ui-d2d` and native D2D surfaces)** is the **sole renderer** across every LeanShell binary and surface (launcher, dock/panel, OSDs, flyouts, switchers, snap overlays, and `leanshell-settings`), meeting our ~0% idle CPU, minimal memory (~19–21 MB private bytes), and <3 MB binary budgets under MIT licensing.
+This is the historical renderer decision, not a benchmark of the current branch. See the [baseline and build checks](BASELINE.md) for targets, toolchains and measured artifact sizes. Recheck idle behavior, memory and frame timing in a [Windows guest](../docs/vm-testing.md) before drawing conclusions about a new revision.
+
+- **Native Win32 + Direct2D (`ui-d2d` and native D2D surfaces)** is the **sole renderer** across every LeanShell binary and surface (launcher, dock/panel, OSDs, flyouts, switchers, snap overlays, and `leanshell-settings`), with an event-driven design and no separate rendering runtime.
 - **Slint (`ui-slint` and `settings/*.slint`)** was benchmarked and **completely removed** from the repository: every tested Slint backend (Skia, Vello, Software) exceeded LeanShell's memory, binary size, and latency targets while introducing GPLv3/royalty-free licensing constraints.
 
 ---
@@ -30,5 +32,5 @@ Measurements taken in the standard LeanShell Windows 11 VM environment (Windows 
 
 1. **Zero external rendering runtime:** Links directly to inbox Windows `d2d1.dll`, `dwrite.dll`, and `dwmapi.dll`.
 2. **Minimalist binary footprint:** Keeps release executables under 3 MB (`leanshell.exe` and `leanshell-settings.exe`).
-3. **Lowest possible memory consumption:** 19.4 MB private bytes (2–3× leaner than Skia/Vello).
+3. **Private memory:** Direct2D had the lowest reported private memory of these historical configurations. This comparison does not establish a lower bound or a result for today's build.
 4. **Uniform Win32 event loop & MIT license:** Every window in the workspace uses pure Win32 + Direct2D without mixed UI toolkits or incompatible licenses. Legacy `backend` / `slint_renderer` keys in older user `config.toml` files are harmlessly ignored on startup.

@@ -80,7 +80,7 @@ Restructure the workspace so UI toolkits are swappable:
 ## Phase 5: Native Direct2D Consolidation (Verified & Slint Removed)
 
 - Benchmarked native Direct2D (`ui-d2d`) against alternative toolkit backends (Skia/Vello/Software) in `bench/BACKENDS.md`.
-- Direct2D won decisively across every budget (~20 MB private bytes, 0% idle CPU/GPU, <3 MB binary size, zero third-party UI runtime).
+- The historical comparison favored Direct2D. Current targets and separately scoped measurements are recorded in [the baseline](bench/BASELINE.md).
 - Removed `ui-slint` and converted `leanshell-settings` (`settings/`) to 100% native Win32 + Direct2D, unifying the entire workspace under one zero-dependency native graphics stack (`d2d1.dll`, `dwrite.dll`, `dwmapi.dll`).
 
 **Exit:** 100% native Direct2D workspace (`leanshell.exe` and `leanshell-settings.exe`), benchmark comparison recorded in `bench/BACKENDS.md`.
