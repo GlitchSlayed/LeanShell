@@ -17,6 +17,17 @@ This document records the upstream Wisp performance baselines and LeanShell budg
 | **GPU Usage (Idle, Direct2D)** | 0% | 0% | % |
 | **Threads (Idle)** | 14 – 18 threads | <= 20 threads | count |
 
+## LeanShell release artifact check · 2026-12-16
+
+Side-by-side release builds in separate target directories, Rust 1.99.1, Windows x64 GNU target, MinGW-w64 GCC 14 POSIX and GNU Binutils 2.44. These are on-disk sizes of stripped PE executables, **not** RAM, startup or idle measurements. They need not match MSVC release sizes.
+
+| Binary | [Base](https://github.com/GlitchSlayed/LeanShell/commit/abfe37f9f06372c6e57689d2f30da01e5a1a2068) | [Preview + search](https://github.com/GlitchSlayed/LeanShell/commit/5251b49234047a406d1a0438a95fe2ecaa22830c) | Change |
+| --- | ---: | ---: | ---: |
+| `leanshell.exe` | 2,663,936 bytes | 2,675,200 bytes | +11,264 bytes |
+| `leanshell-settings.exe` | 1,393,606 bytes | 1,393,550 bytes | −56 bytes |
+
+Reproduce with `cargo build --locked --target x86_64-pc-windows-gnu --release -p leanshell -p leanshell-settings`. Ensure the matching MinGW resource compiler is on PATH. Check the build output for resource warnings, inspect the PE subsystem and `.rsrc` section, and compare exact file lengths. The shell stays under the 3 MB budget in these builds. A native Windows test remains necessary for runtime budgets.
+
 ## Reference Hardware Baseline (Wisp 0.2.0 Reference)
 - **CPU:** 12th Gen Intel(R) Core(TM) i5-12500H
 - **Memory:** 16 GB RAM

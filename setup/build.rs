@@ -1,31 +1,28 @@
-use std::io::Write;
+use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 
-fn main() {
+mod payload;
+
+fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=../assets/wisp.ico");
+    println!("cargo:rerun-if-changed=../LICENSE");
+    println!("cargo:rerun-if-changed=../README.md");
     println!("cargo:rerun-if-env-changed=LEANSHELL_EMBED_DIR");
 
     // Optionally embed release executables (leanshell.exe, leanshell-settings.exe) into payload.zip
     // when packaged with LEANSHELL_EMBED_DIR set so leanshell-setup.exe is a single self-contained installer.
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR missing"));
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("OUT_DIR missing"))?);
     let payload_zip = out_dir.join("payload.zip");
     if let Some(dir) = std::env::var_os("LEANSHELL_EMBED_DIR").filter(|s| !s.is_empty()) {
         let dir = PathBuf::from(dir);
-        let file = std::fs::File::create(&payload_zip).expect("create payload.zip");
-        let mut writer = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for name in ["leanshell.exe", "leanshell-settings.exe", "LICENSE", "README.md"] {
+        payload::write(File::create(&payload_zip)?, |name| {
             let src = dir.join(name);
-            if src.is_file() {
-                println!("cargo:rerun-if-changed={}", src.display());
-                let bytes = std::fs::read(&src).expect("read embedded asset");
-                writer.start_file(name, opts).expect("start zip entry");
-                writer.write_all(&bytes).expect("write zip entry");
-            }
-        }
-        writer.finish().expect("finish payload.zip");
+            println!("cargo:rerun-if-changed={}", src.display());
+            File::open(&src).map_err(|error| io::Error::new(error.kind(), format!("Cannot embed {name}: {error}")))
+        })?;
     } else {
-        std::fs::write(&payload_zip, []).expect("write empty payload placeholder");
+        std::fs::write(&payload_zip, [])?;
     }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -45,4 +42,5 @@ fn main() {
             println!("cargo:warning=failed to embed Windows resources: {e}");
         }
     }
+    Ok(())
 }
