@@ -5,6 +5,14 @@ use super::{LIST_PAD, LIST_ROW, LIST_TEXT_MAX, window_list_rows};
 use crate::{PanelEdge, WmRect};
 use std::fmt::Write;
 
+const TEXT_PAD: f32 = 8.0;
+
+/// Keep the text off the hover highlight edges. Very narrow work areas
+/// give up the gutter before it can consume more than half a row.
+pub fn text_inset(row_width: f32) -> f32 {
+    (row_width * 0.25).clamp(0.0, TEXT_PAD)
+}
+
 /// Physical work area on the usable side of the hovered dock item. Reserve
 /// the same margin at screen edges as between the icon and the list.
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +60,7 @@ impl WindowBounds {
         } else {
             text_width.ceil().clamp(1.0, LIST_TEXT_MAX)
         };
-        let width = (((text + 2.0 * LIST_PAD.0) * self.scale).ceil() as i32).min(self.area.width());
+        let width = (((text + 2.0 * (LIST_PAD.0 + TEXT_PAD)) * self.scale).ceil() as i32).min(self.area.width());
         let height = ((n as f32 * LIST_ROW + 2.0 * LIST_PAD.1) * self.scale).ceil() as i32;
         let area = self.area;
         let center = |start: i32, end: i32, len: i32, lo: i32, hi: i32| {
@@ -237,6 +245,18 @@ mod tests {
                 assert!(seen.iter().all(|v| *v));
                 assert_eq!(page.first, 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_narrow_row_reduces_its_gutter_without_eating_the_label() {
+        assert_eq!(super::text_inset(280.0), 8.0);
+        assert_eq!(super::text_inset(-1.0), 0.0);
+        for quarter in 1..=4096 {
+            let width = quarter as f32 * 0.25;
+            let gutter = super::text_inset(width);
+            assert!(width - 2.0 * gutter >= width * 0.5);
+            assert!((0.0..=8.0).contains(&gutter));
         }
     }
 

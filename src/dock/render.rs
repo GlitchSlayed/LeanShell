@@ -184,16 +184,9 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         tip.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         tip.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         tip.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        let row = dw.CreateTextFormat(
-            text,
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.5 * scale,
-            w!("en-us"),
-        )?;
+        let row = format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.5)?;
         row.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let row = leanshell_ui_d2d::ellipsized(dw, row)?;
         Ok(Formats {
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
@@ -363,13 +356,15 @@ impl Renderer {
                     }
                 }
                 unsafe { target.brush.SetColor(&palette.text) };
-                leanshell_render::text::encode_label(units, row);
+                let inset = logic::window_page::text_inset(line.right - line.left);
+                let bounds = rect(line.left + inset, line.top, line.right - inset, line.bottom);
+                leanshell_render::text::encode_row(units, row);
                 // SAFETY: DrawText reads the encoded row synchronously while units is borrowed.
                 unsafe {
                     target.rt.DrawText(
                         units,
                         &formats.row,
-                        &line,
+                        &bounds,
                         &target.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -384,7 +379,7 @@ impl Renderer {
     pub fn measure_window_text(&mut self, rows: &[String]) -> Result<f32> {
         let mut width = 0.0f32;
         for row in rows {
-            leanshell_render::text::encode_label(&mut self.label_units, row);
+            leanshell_render::text::encode_row(&mut self.label_units, row);
             unsafe {
                 let layout = self.shared.dw.CreateTextLayout(
                     &self.label_units,

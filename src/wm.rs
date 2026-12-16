@@ -5,6 +5,7 @@
 //! - Dynamic Master-Stack tiling per monitor (`Win+T` / menu / launcher)
 //! - DWM active window border styling with clean restoration
 
+use leanshell_ui_d2d::ellipsized;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,7 +85,7 @@ fn draw_text(
     value: &str,
     area: D2D_RECT_F,
 ) {
-    leanshell_render::text::encode_label(wide, value);
+    leanshell_render::text::encode_row(wide, value);
     // SAFETY: `wide` holds valid UTF-16 text for `DrawText`.
     unsafe {
         rt.DrawText(
@@ -95,20 +96,6 @@ fn draw_text(
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
-    }
-}
-
-fn make_ellipsized(dw: &IDWriteFactory, format: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
-    // SAFETY: Creating ellipsis trimming sign and applying to a valid DirectWrite format.
-    unsafe {
-        let sign = dw.CreateEllipsisTrimmingSign(&format)?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
-        };
-        format.SetTrimming(&trimming, &sign)?;
-        Ok(format)
     }
 }
 
@@ -141,7 +128,7 @@ impl SwitcherFormats {
                 Ok(fmt)
             };
             Ok(Self {
-                title: make_ellipsized(
+                title: ellipsized(
                     dw,
                     make(
                         fonts.text,
@@ -152,7 +139,7 @@ impl SwitcherFormats {
                         DWRITE_WORD_WRAPPING_NO_WRAP,
                     )?,
                 )?,
-                subtitle: make_ellipsized(
+                subtitle: ellipsized(
                     dw,
                     make(
                         fonts.text,
@@ -163,7 +150,7 @@ impl SwitcherFormats {
                         DWRITE_WORD_WRAPPING_NO_WRAP,
                     )?,
                 )?,
-                pill: make_ellipsized(
+                pill: ellipsized(
                     dw,
                     make(
                         fonts.text,

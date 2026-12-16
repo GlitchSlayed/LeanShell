@@ -7,9 +7,28 @@ use leanshell_render::{Color, Frame, Renderer};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, IDWriteFactory, IDWriteTextFormat,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Result;
+
+/// Share one character-aware truncation policy across native title formats.
+pub fn ellipsized(dw: &IDWriteFactory, format: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
+    // SAFETY: Both interfaces stay alive for the call. DirectWrite retains
+    // the trimming sign for as long as this format needs it.
+    unsafe {
+        let sign = dw.CreateEllipsisTrimmingSign(&format)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        format.SetTrimming(&trimming, &sign)?;
+        Ok(format)
+    }
+}
 
 pub fn to_d2d_color(c: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F {

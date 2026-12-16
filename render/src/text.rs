@@ -7,6 +7,16 @@ pub fn encode_label(buffer: &mut Vec<u16>, text: &str) {
     buffer.extend(text.encode_utf16());
 }
 
+/// A window caption can contain explicit line breaks even with word wrap
+/// off. Keep one UTF-16 unit per separator so character ranges stay valid.
+pub fn encode_row(buffer: &mut Vec<u16>, text: &str) {
+    buffer.clear();
+    buffer.extend(text.encode_utf16().map(|unit| match unit {
+        0x09..=0x0d | 0x85 | 0x2028 | 0x2029 => u16::from(b' '),
+        _ => unit,
+    }));
+}
+
 /// Render a dynamic label without a temporary formatted String.
 pub fn compose<'a>(buffer: &'a mut String, text: std::fmt::Arguments<'_>) -> &'a str {
     buffer.clear();
@@ -72,7 +82,8 @@ impl<T> LayoutSlot<T> {
         build: impl FnOnce(&[u16]) -> Result<T, E>,
     ) -> Result<&T, E> {
         if self.layout.is_none() || self.size != size || self.text != text || self.highlights != highlights {
-            encode_label(scratch, text);
+            // Launcher titles, query and chip all use a single-line format.
+            encode_row(scratch, text);
             let layout = build(scratch)?;
             text.clone_into(&mut self.text);
             highlights.clone_into(&mut self.highlights);
@@ -105,6 +116,26 @@ pub fn align_rows<T: Default>(rows: &mut Vec<T>, previous: usize, first: usize, 
 #[cfg(test)]
 mod tests {
     use super::{LayoutSlot, align_rows, compose, encode_label, initial, write_hint};
+    #[test]
+    fn hard_breaks_stay_on_one_row_without_shifting_unicode_ranges() {
+        let title = "🍉\r\nデータ\tA\u{b}B\u{c}C\u{85}D\u{2028}E\u{2029}א";
+        let mut units = Vec::with_capacity(48);
+        let start = units.as_ptr();
+        super::encode_row(&mut units, title);
+        assert_eq!(String::from_utf16(&units).unwrap(), "🍉  データ A B C D E א");
+        assert_eq!(units.len(), title.encode_utf16().count());
+        let mut slot = LayoutSlot::default();
+        let visible = slot
+            .shape(title, (80.0, 18.0), &[(4, 3)], &mut units, |row| {
+                String::from_utf16(row)
+            })
+            .expect("well-formed caption");
+        assert_eq!(visible, "🍉  データ A B C D E א");
+        super::encode_row(&mut units, "a");
+        assert_eq!(units, [u16::from(b'a')]);
+        assert_eq!(start, units.as_ptr());
+    }
+
     #[test]
     fn layout_keys_track_unicode_highlights_size_and_failed_builds() {
         let mut slot = LayoutSlot::default();

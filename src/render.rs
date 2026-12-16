@@ -1,6 +1,7 @@
 //! Draws with Direct2D and DirectWrite in device-independent pixels (DIPs).
 //! The render target's DPI controls scaling.
 
+use leanshell_ui_d2d::ellipsized;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -333,19 +334,6 @@ impl Fonts {
             display: pick(w!("Segoe UI Variable Display"), w!("Segoe UI")),
             icons: pick(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")),
         }
-    }
-}
-
-unsafe fn ellipsized(dw: &IDWriteFactory, format: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
-    unsafe {
-        let sign = dw.CreateEllipsisTrimmingSign(&format)?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
-        };
-        format.SetTrimming(&trimming, &sign)?;
-        Ok(format)
     }
 }
 

@@ -168,7 +168,10 @@ fn every_window_can_be_selected_even_on_one_row_displays() {
 
 #[test]
 fn window_pages_stay_inside_work_area_and_keep_the_footer_still() {
-    use leanshell_core::{PanelEdge, WmRect, dock::window_page::WindowBounds};
+    use leanshell_core::{
+        PanelEdge, WmRect,
+        dock::window_page::{WindowBounds, text_inset},
+    };
     let mut checks = 0;
     for dpi in DPIS {
         let scale = dpi as f32 / 96.0;
@@ -215,6 +218,11 @@ fn window_pages_stay_inside_work_area_and_keep_the_footer_still() {
                             }
                             let width = rect.width() as f32 / scale;
                             let row = LIST_PAD.1 + (cap as f32 - 0.5) * LIST_ROW;
+                            let line = width - 2.0 * LIST_PAD.0;
+                            let inset = text_inset(line);
+                            assert!(line > 2.0 * inset);
+                            // Inside the highlight but before the title is still a hit.
+                            assert_eq!(page.hit(LIST_PAD.0 + inset / 2.0, row, width), Some(cap - 1));
                             assert_eq!(page.hit(0.0, row, width), None);
                             assert_eq!(page.hit(width - LIST_PAD.0, row, width), None);
                             assert_eq!(page.hit(width / 2.0, row, width), Some(cap - 1));
@@ -223,6 +231,12 @@ fn window_pages_stay_inside_work_area_and_keep_the_footer_still() {
                             assert!(!page.paged());
                             let small = bounds.place(&page, 21.0).unwrap();
                             assert!(small.width() <= rect.width());
+                            // If not work-area constrained, preserve the requested
+                            // 21 DIPs plus the two text gutters and outer padding.
+                            if small.width() < rect.width() {
+                                let span = small.width() as f32 / scale - 2.0 * LIST_PAD.0;
+                                assert!(span - 2.0 * text_inset(span) >= 21.0 - 0.001);
+                            }
                             assert!(small.height() < rect.height());
                             checks += 1;
                         }
