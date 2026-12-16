@@ -19,6 +19,8 @@ pub mod space;
 mod status;
 #[path = "dock/tray.rs"]
 mod tray;
+#[path = "dock/tray_page.rs"]
+mod tray_page;
 #[path = "dock/window_page.rs"]
 mod window_page;
 
@@ -42,7 +44,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-    VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+    VK_LBUTTON, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -254,6 +256,7 @@ struct State {
     flyout: HWND,
     flyout_open: bool,
     flyout_hover: Option<usize>,
+    flyout_grid: tray_page::Grid,
     flyout_renderer: render::Renderer,
     tip: HWND,
     tip_renderer: render::Renderer,
@@ -368,6 +371,7 @@ impl Dock {
             flyout: HWND::default(),
             flyout_open: false,
             flyout_hover: None,
+            flyout_grid: tray_page::Grid::default(),
             flyout_renderer: render::Renderer::new()?,
             tip: HWND::default(),
             tip_renderer: render::Renderer::new()?,
@@ -1894,7 +1898,7 @@ impl State {
         let scale = self.dpi as f32 / 96.0;
         let mut flyout = RECT::default();
         let _ = unsafe { GetWindowRect(self.flyout, &mut flyout) };
-        let (left, top) = logic::flyout_cell(index);
+        let (left, top) = self.flyout_grid.cell(index);
         let px = |dip: f32| (dip * scale).round() as i32;
         RECT {
             left: flyout.left + px(left),
@@ -1918,7 +1922,7 @@ impl State {
             }
         }
         if self.flyout_open {
-            for (position, &index) in self.hidden.iter().enumerate() {
+            for (position, &index) in self.flyout_grid.visible(&self.hidden).iter().enumerate() {
                 rects
                     .icons
                     .insert(self.tray[index].icon.key(), self.cell_rect(position));
@@ -1967,7 +1971,7 @@ impl State {
             if !self.flyout_open {
                 self.open_flyout();
             }
-            self.flyout_hover = hover.filter(|&i| i < self.hidden.len());
+            self.flyout_hover = hover.filter(|&i| i < self.flyout_grid.visible(&self.hidden).len());
             self.tip_target = self.flyout_hover.map(tray::Tip::Flyout);
         } else {
             self.tip_target = match self.hover_part {
@@ -1995,10 +1999,14 @@ impl State {
         self.hide_windows();
         self.flyout_open = true;
         self.flyout_hover = None;
+        self.flyout_grid = tray_page::Grid::default();
         self.layout_flyout();
+        if !self.flyout_open {
+            return;
+        }
         unsafe {
             let _ = ShowWindow(self.flyout, SW_SHOWNA);
-            // The click on the chevron lets Wisp take the foreground, which
+            // The click on the chevron lets LeanShell take the foreground, which
             // the flyout needs for Esc and to close on a click elsewhere.
             if !self.held {
                 let _ = SetForegroundWindow(self.flyout);
@@ -2008,25 +2016,62 @@ impl State {
         self.publish_rects();
     }
 
-    /// Sizes the flyout to its icons and centers it above the chevron.
+    fn flyout_page_changed(&mut self) {
+        self.flyout_hover = None;
+        if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
+            self.hide_tip();
+        }
+        self.publish_rects();
+        // SAFETY: the popup belongs to this UI thread and remains open.
+        unsafe {
+            let _ = InvalidateRect(Some(self.flyout), None, false);
+        }
+    }
+
+    /// Fit the popup between its opening edge and the opposite work-area edge.
     fn layout_flyout(&mut self) {
         let scale = self.dpi as f32 / 96.0;
-        let (width, height) = logic::flyout_size(self.hidden.len());
-        let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
         let Some(chevron) = self.part_rect(logic::Part::Chevron) else {
+            self.close_flyout();
             return;
         };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        unsafe {
-            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        // SAFETY: the dock window is live and info includes its initialized size.
+        if !unsafe { GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
+            self.close_flyout();
+            return;
         }
         let margin = (logic::FLYOUT_GAP * scale).round() as i32;
-        let monitor = info.rcMonitor;
-        let layout_scale = logic::layout_scale(self.app_icon_size);
-        let dock_h = (logic::height(layout_scale) * scale).round() as i32;
+        let monitor = info.rcWork;
+        let dock_h = self.height;
+        let mut available_w = monitor.right - monitor.left;
+        let mut available_h = monitor.bottom - monitor.top;
+        match self.effective_edge() {
+            PanelEdge::Top => available_h = monitor.bottom - self.top - dock_h,
+            PanelEdge::Bottom => available_h = self.top - monitor.top,
+            PanelEdge::Left => available_w = monitor.right - self.left - self.width,
+            PanelEdge::Right => available_w = self.left - monitor.left,
+        }
+        let Some(grid) = self.flyout_grid.fit(
+            self.hidden.len(),
+            (available_w - 2 * margin) as f32 / scale,
+            (available_h - 2 * margin) as f32 / scale,
+        ) else {
+            self.close_flyout();
+            return;
+        };
+        if self.flyout_grid != grid {
+            self.flyout_hover = None;
+            if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
+                self.hide_tip();
+            }
+        }
+        self.flyout_grid = grid;
+        let (width, height) = grid.size();
+        let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
         let (x, y) = match self.effective_edge() {
             PanelEdge::Top => (
                 ((chevron.left + chevron.right - width) / 2)
@@ -2355,7 +2400,8 @@ impl State {
                 self.part_rect(logic::Part::Tray(i)),
             ),
             Some(tray::Tip::Flyout(i)) => (
-                self.hidden
+                self.flyout_grid
+                    .visible(&self.hidden)
                     .get(i)
                     .and_then(|&index| self.tray.get(index))
                     .map(|shown| shown.icon.tip.clone())
@@ -3492,11 +3538,8 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         };
         let scale = s.dpi as f32 / 96.0;
         let cell_at = |s: &State, lp: LPARAM| {
-            logic::flyout_hit(
-                (lp.0 as i16) as f32 / scale,
-                ((lp.0 >> 16) as i16) as f32 / scale,
-                s.hidden.len(),
-            )
+            s.flyout_grid
+                .hit((lp.0 as i16) as f32 / scale, ((lp.0 >> 16) as i16) as f32 / scale)
         };
         match msg {
             WM_PAINT => {
@@ -3508,6 +3551,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     palette,
                     dpi,
                     flyout_hover,
+                    flyout_grid,
                     flyout_renderer,
                     tip_renderer,
                     tip_text,
@@ -3534,7 +3578,8 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                             dpi: *dpi,
                             palette,
                             tray,
-                            hidden,
+                            hidden: flyout_grid.visible(hidden),
+                            grid: *flyout_grid,
                             hover: *flyout_hover,
                         },
                     )
@@ -3547,7 +3592,10 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             _ if tip => {}
             WM_MOUSEMOVE => {
-                let hover = cell_at(&s, lp);
+                let hover = match cell_at(&s, lp) {
+                    Some(tray_page::Hit::Icon(i)) => Some(i),
+                    _ => None,
+                };
                 if s.flyout_hover != hover {
                     s.flyout_hover = hover;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3569,8 +3617,11 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             // Like the taskbar's overflow, the flyout closes once an icon is used.
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                if let Some(position) = cell_at(&s, lp)
-                    && let Some(&index) = s.hidden.get(position)
+                let hit = cell_at(&s, lp);
+                if msg == WM_LBUTTONUP && hit == Some(tray_page::Hit::Next) && s.flyout_grid.step(true) {
+                    s.flyout_page_changed();
+                } else if let Some(tray_page::Hit::Icon(position)) = hit
+                    && let Some(&index) = s.flyout_grid.visible(&s.hidden).get(position)
                 {
                     let rect = s.cell_rect(position);
                     let center = POINT {
@@ -3584,6 +3635,18 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         Action::Menu
                     };
                     s.click_tray(index, action, center);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                if s.flyout_grid.scroll((wp.0 >> 16) as i16) {
+                    s.flyout_page_changed();
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wp.0 == VK_NEXT.0 as usize || wp.0 == VK_PRIOR.0 as usize => {
+                if s.flyout_grid.step(wp.0 == VK_NEXT.0 as usize) {
+                    s.flyout_page_changed();
                 }
                 return LRESULT(0);
             }

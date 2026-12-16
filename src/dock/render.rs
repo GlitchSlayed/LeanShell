@@ -150,6 +150,7 @@ pub struct FlyoutFrame<'a> {
     pub palette: &'a Palette,
     pub tray: &'a [Shown],
     pub hidden: &'a [usize],
+    pub grid: super::tray_page::Grid,
     pub hover: Option<usize>,
 }
 
@@ -296,8 +297,8 @@ impl Renderer {
     }
 
     pub fn draw_flyout(&mut self, hwnd: HWND, frame: &FlyoutFrame) -> Result<()> {
-        self.paint(hwnd, frame.dpi, frame.palette, |target, _, _| {
-            draw_flyout(target, frame)
+        self.paint(hwnd, frame.dpi, frame.palette, |target, formats, _| {
+            draw_flyout(target, formats, frame)
         })
     }
 
@@ -691,7 +692,7 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32) -> Re
     Ok(())
 }
 
-fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
+fn draw_flyout(target: &mut Target, formats: &Formats, frame: &FlyoutFrame) -> Result<()> {
     background(target, frame.palette, 1.0);
     let shown = frame.hidden.iter().filter_map(|&index| frame.tray.get(index));
     target
@@ -701,7 +702,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     let snap = |dip: f32| (dip * scale).round() / scale;
     let cell = logic::FLYOUT_CELL;
     for (index, shown) in shown.enumerate() {
-        let (left, top) = logic::flyout_cell(index);
+        let (left, top) = frame.grid.cell(index);
         if frame.hover == Some(index) {
             unsafe {
                 target.brush.SetColor(&frame.palette.row_selected);
@@ -720,6 +721,34 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
             }
         }
         tray_icon(target, frame.dpi, shown, left + cell / 2.0, top + cell / 2.0)?;
+    }
+    if let Some((width, top, page)) = frame.grid.footer() {
+        let pages = frame.grid.pages();
+        let label = if width < 136.0 {
+            "›"
+        } else {
+            let action = if page == pages { "First" } else { "Next" };
+            leanshell_render::text::compose(
+                &mut target.status_label,
+                format_args!("{page} / {pages}   ·   {action} ›"),
+            )
+        };
+        // SAFETY: this brush belongs to the current popup target.
+        unsafe {
+            target.brush.SetColor(&frame.palette.text);
+        }
+        text(
+            &target.rt,
+            &target.brush,
+            &formats.small,
+            label,
+            rect(
+                logic::FLYOUT_PAD,
+                top,
+                width - logic::FLYOUT_PAD,
+                frame.grid.size().1 - logic::FLYOUT_PAD,
+            ),
+        );
     }
     Ok(())
 }

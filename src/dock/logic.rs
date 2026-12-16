@@ -428,33 +428,6 @@ pub const FLYOUT_COLUMNS: usize = 5;
 /// Space between the flyout and the dock.
 pub const FLYOUT_GAP: f32 = 8.0;
 
-/// The flyout's size in DIPs for `count` icons; an empty one keeps one cell.
-pub fn flyout_size(count: usize) -> (f32, f32) {
-    let columns = count.clamp(1, FLYOUT_COLUMNS);
-    let rows = count.max(1).div_ceil(FLYOUT_COLUMNS);
-    (
-        2.0 * FLYOUT_PAD + columns as f32 * FLYOUT_CELL,
-        2.0 * FLYOUT_PAD + rows as f32 * FLYOUT_CELL,
-    )
-}
-
-/// The cell's top-left corner.
-pub fn flyout_cell(index: usize) -> (f32, f32) {
-    (
-        FLYOUT_PAD + (index % FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
-        FLYOUT_PAD + (index / FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
-    )
-}
-
-pub fn flyout_hit(x: f32, y: f32, count: usize) -> Option<usize> {
-    if x < FLYOUT_PAD || y < FLYOUT_PAD {
-        return None;
-    }
-    let column = ((x - FLYOUT_PAD) / FLYOUT_CELL) as usize;
-    let index = ((y - FLYOUT_PAD) / FLYOUT_CELL) as usize * FLYOUT_COLUMNS + column;
-    (column < FLYOUT_COLUMNS && index < count).then_some(index)
-}
-
 /// The status parts follow the apps, after a separator.
 pub fn status_width(parts: &[Part]) -> f32 {
     SEPARATOR + parts.iter().map(|part| part.width()).sum::<f32>()
@@ -997,27 +970,6 @@ mod tests {
         assert_eq!(&parts(Some(0), false, false)[..], [Part::Chevron, Part::Clock]);
         // Tray icons fit the dock's height budget.
         const { assert!(TRAY_ICON < HEIGHT && TRAY_ICON < TRAY_W) };
-    }
-    #[test]
-    fn flyout_grid_wraps_at_five() {
-        assert_eq!(flyout_size(0), flyout_size(1));
-        assert_eq!(
-            flyout_size(3),
-            (2.0 * FLYOUT_PAD + 3.0 * FLYOUT_CELL, 2.0 * FLYOUT_PAD + FLYOUT_CELL)
-        );
-        assert_eq!(
-            flyout_size(6),
-            (
-                2.0 * FLYOUT_PAD + 5.0 * FLYOUT_CELL,
-                2.0 * FLYOUT_PAD + 2.0 * FLYOUT_CELL
-            )
-        );
-        assert_eq!(flyout_cell(6), (FLYOUT_PAD + FLYOUT_CELL, FLYOUT_PAD + FLYOUT_CELL));
-        let (x, y) = flyout_cell(6);
-        assert_eq!(flyout_hit(x + 1.0, y + 1.0, 7), Some(6));
-        assert_eq!(flyout_hit(x + 1.0, y + 1.0, 6), None);
-        assert_eq!(flyout_hit(FLYOUT_PAD - 1.0, 10.0, 3), None);
-        assert_eq!(flyout_hit(FLYOUT_PAD + 5.0 * FLYOUT_CELL + 1.0, 10.0, 9), None);
     }
 }
 
