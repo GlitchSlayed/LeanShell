@@ -31,6 +31,9 @@ pub enum Action {
     Command(Command),
     /// Opens the surface at this index in the surface library.
     Surface(usize),
+    /// In-panel navigation, never sent to the device worker.
+    Panel(&'static str),
+    BackToNow,
     /// A row that only shows information, such as "Looking for networks…".
     None,
 }

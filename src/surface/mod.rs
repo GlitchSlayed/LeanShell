@@ -60,6 +60,8 @@ pub enum Part {
     Bluetooth,
     /// The default output device's volume.
     Volume,
+    /// Opens the native mixer without reading devices in the parent.
+    Sound,
     /// Output devices to switch between.
     Outputs,
     /// One volume per app that plays sound.
@@ -372,8 +374,33 @@ impl Library {
 pub fn first_control(widgets: &[Widget]) -> usize {
     widgets
         .iter()
-        .position(|w| !matches!(w.input, Input::Info { .. }))
+        .position(|w| {
+            !matches!(
+                w.input,
+                Input::Info { .. }
+                    | Input::Link {
+                        action: Action::BackToNow
+                    }
+            )
+        })
         .unwrap_or(0)
+}
+
+/// The way back stays visible even when a child filter has no matches.
+/// Leave the first interactive control selected, not the navigation row.
+pub(crate) fn back_to_now(no_matches: bool) -> Widget {
+    let mut back = Widget::new(
+        "‹ Back to Now",
+        if no_matches { "Nothing matches · Esc" } else { "Esc" },
+        GLYPH,
+        Input::Link {
+            action: Action::BackToNow,
+        },
+    );
+    back.id = "nav:now".into();
+    back.quiet = true;
+    back.wide = true;
+    back
 }
 
 /// Shown on surface rows.
@@ -387,7 +414,7 @@ pub fn resolve(spec: &Spec, state: &State, filter: &str, calendar: Cursor) -> Ve
         .enumerate()
         .flat_map(|(index, part)| {
             widgets(part, state, calendar).into_iter().map(move |mut widget| {
-                if spec.title == "Now" {
+                if spec.title.eq_ignore_ascii_case("Now") {
                     widget.quiet = true;
                     widget.wide = true;
                 }
@@ -434,7 +461,7 @@ impl Spec {
                 Part::Apps => updates.sources.include(Sources::MIXER),
                 Part::Media => updates.sources.include(Sources::MEDIA),
                 // Dedicated network and device panels own their radio workers.
-                Part::Networks | Part::Devices | Part::Link { .. } => {}
+                Part::Networks | Part::Devices | Part::Sound | Part::Link { .. } => {}
             }
         }
         updates
@@ -443,6 +470,9 @@ impl Spec {
     /// Checks what a valid TOML spec could still get wrong.
     fn check(&self) -> Result<(), String> {
         for part in &self.parts {
+            if matches!(part, Part::Sound) && self.title.eq_ignore_ascii_case("Sound") {
+                return Err("the Sound panel cannot link to itself".into());
+            }
             if let Part::Link { title, target, .. } = part {
                 let lower = target.trim().to_ascii_lowercase();
                 // "C:\…" is a path; "https:…" is a scheme.
@@ -516,7 +546,7 @@ fn widgets(part: &Part, state: &State, calendar: Cursor) -> Vec<Widget> {
                     detail,
                     glyph::WIFI,
                     Input::Link {
-                        action: Action::Command(Command::RadioView(true)),
+                        action: Action::Panel("Wi-Fi"),
                     },
                 )]
             }
@@ -536,11 +566,19 @@ fn widgets(part: &Part, state: &State, calendar: Cursor) -> Vec<Widget> {
                     detail,
                     glyph::BLUETOOTH,
                     Input::Link {
-                        action: Action::Command(Command::RadioView(false)),
+                        action: Action::Panel("Bluetooth"),
                     },
                 )]
             }
         },
+        Part::Sound => vec![Widget::new(
+            "Sound",
+            "Output devices and app volumes",
+            glyph::SPEAKER,
+            Input::Link {
+                action: Action::Panel("Sound"),
+            },
+        )],
         Part::Volume => match &state.audio {
             None => vec![checking("Volume", glyph::VOLUME)],
             Some(None) => Vec::new(),
@@ -727,6 +765,57 @@ mod tests {
         let library = Library::load();
         assert!(library.specs.iter().any(|s| s.title == "Sound"));
         assert!(library.specs.iter().any(|s| s.title == "Now"));
+    }
+
+    #[test]
+    fn sound_is_a_local_link_beside_the_existing_volume_slider() {
+        let spec: Spec = toml::from_str(include_str!("now.toml")).unwrap();
+        let rows = resolve(&spec, &state(), "", Cursor::default());
+        let slider = rows
+            .iter()
+            .position(|w| {
+                matches!(
+                    w.input,
+                    Input::Slider {
+                        target: Target::Master,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let sound = &rows[slider + 1];
+        assert!(sound.quiet && sound.wide);
+        assert_eq!(sound.activate(0), Some(Action::Panel("Sound")));
+        assert_eq!(rows[slider].activate(0), Some(Action::Command(Command::Mute(true))));
+        assert_eq!(
+            resolve(&spec, &State::default(), "app volumes", Cursor::default()),
+            std::slice::from_ref(sound)
+        );
+    }
+
+    #[test]
+    fn back_is_available_but_does_not_take_initial_focus_from_a_control() {
+        let sound: Spec = toml::from_str(include_str!("sound.toml")).unwrap();
+        let mut rows = resolve(&sound, &state(), "", Cursor::default());
+        rows.insert(0, back_to_now(false));
+        assert_eq!(first_control(&rows), 1);
+        assert_eq!(rows[0].activate(0), Some(Action::BackToNow));
+        let rects = nav::layout(&rows, 664.0);
+        assert_eq!(nav::neighbour(&rects, 1, nav::Direction::Up), Some(0));
+        let empty = back_to_now(true);
+        assert_eq!(empty.activate(0), Some(Action::BackToNow));
+        assert!(empty.detail.contains("Nothing matches"));
+    }
+
+    #[test]
+    fn old_now_specs_remain_opt_in_and_sound_cannot_link_to_itself() {
+        let old: Spec = toml::from_str("title = 'Now'\n[[part]]\nkind = 'volume'").unwrap();
+        assert_eq!(resolve(&old, &state(), "", Cursor::default()).len(), 1);
+        let mut link: Spec = toml::from_str("title = 'Now'\n[[part]]\nkind = 'sound'").unwrap();
+        assert!(link.check().is_ok());
+        assert_eq!(link.updates(), Updates::default());
+        link.title = "SOUND".into();
+        assert!(link.check().is_err());
     }
 
     #[test]

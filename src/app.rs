@@ -538,8 +538,18 @@ struct Morph {
     from_opacity: f32,
 }
 
+/// One level of navigation. Do not retain old widgets, device state or Wi-Fi input.
+struct NowBookmark {
+    index: usize,
+    filter: crate::editor::Editor,
+    calendar: CalendarCursor,
+    focus_id: Option<String>,
+    scroll: f32,
+}
+
 /// A surface shown instead of the results. The query filters its widgets.
 struct OpenSurface {
+    now: Option<NowBookmark>,
     /// Per-open navigation, never written to the user's preferences.
     calendar: CalendarCursor,
     updates: surface::Updates,
@@ -554,6 +564,62 @@ struct OpenSurface {
     scroll: f32,
     /// The query before the surface opened. Leaving it restores the query.
     query: String,
+}
+
+impl OpenSurface {
+    /// Keep the launcher query for the entire visit. Carry a row ID rather
+    /// than an index: the set of available devices may change in a child.
+    fn visit(
+        index: usize,
+        updates: surface::Updates,
+        previous: Option<Self>,
+        specs: &[surface::Spec],
+        filter: &mut crate::editor::Editor,
+    ) -> (Self, Option<(String, f32)>) {
+        let mut now = None;
+        let mut resume = None;
+        let query = if let Some(mut old) = previous {
+            if old.now.as_ref().is_some_and(|saved| saved.index == index) {
+                resume = old.now;
+            } else if old.index != index
+                && specs
+                    .get(old.index)
+                    .is_some_and(|s| s.title.eq_ignore_ascii_case("Now"))
+            {
+                now = Some(NowBookmark {
+                    index: old.index,
+                    filter: std::mem::take(filter),
+                    calendar: old.calendar,
+                    focus_id: old.widgets.get_mut(old.focus).map(|w| std::mem::take(&mut w.id)),
+                    scroll: old.scroll,
+                });
+            }
+            old.query
+        } else {
+            filter.text().to_owned()
+        };
+        let (calendar, restore) = if let Some(saved) = resume {
+            *filter = saved.filter;
+            (saved.calendar, saved.focus_id.map(|id| (id, saved.scroll)))
+        } else {
+            filter.clear();
+            (CalendarCursor::default(), None)
+        };
+        let open = Self {
+            now,
+            calendar,
+            updates,
+            last_minute: (updates.clock && !updates.sources.is_empty()).then(commands::time::minute_stamp),
+            index,
+            widgets: Vec::new(),
+            rects: Vec::new(),
+            focus: 0,
+            stop: 0,
+            scroll: 0.0,
+            query,
+        };
+        (open, restore)
+    }
 }
 
 /// A list that Tab opens on a result: its actions, or a command's items such
@@ -1783,6 +1849,22 @@ impl Launcher {
                 self.open_surface(*index);
                 return;
             }
+            Action::Panel(title) => {
+                if let Some(index) = self
+                    .surfaces
+                    .specs
+                    .iter()
+                    .position(|s| s.title.eq_ignore_ascii_case(title))
+                    && self.surface.as_ref().is_some_and(|open| open.index != index)
+                {
+                    self.open_surface(index);
+                }
+                return;
+            }
+            Action::BackToNow => {
+                self.back_surface();
+                return;
+            }
         };
         match outcome {
             Ok(()) => self.hide_after_launch(),
@@ -1807,6 +1889,7 @@ impl Launcher {
             scope.query.clear();
         }
         if let Some(open) = &mut self.surface {
+            open.now = None;
             open.query.clear();
         }
     }
@@ -1901,13 +1984,6 @@ impl Launcher {
             Command::WmSnap(dir) => {
                 self.hide();
                 self.wm.snap_active(self.previous_foreground, dir);
-                return;
-            }
-            Command::RadioView(wifi) => {
-                let title = if wifi { "Wi-Fi" } else { "Bluetooth" };
-                if let Some(index) = self.surfaces.specs.iter().position(|s| s.title == title) {
-                    self.open_surface(index);
-                }
                 return;
             }
             Command::RadioSelect(id) => {
@@ -2447,22 +2523,24 @@ impl Launcher {
             self.radios.open(wifi, self.hwnd, WM_APP_COMMANDS);
         }
         let rows_before = self.window_rows();
-        self.surface = Some(OpenSurface {
-            calendar: CalendarCursor::default(),
-            updates,
-            last_minute: (updates.clock && !updates.sources.is_empty()).then(commands::time::minute_stamp),
+        let (open, restore_focus) = OpenSurface::visit(
             index,
-            widgets: Vec::new(),
-            rects: Vec::new(),
-            focus: 0,
-            stop: 0,
-            scroll: 0.0,
-            query: self.editor.text().to_string(),
-        });
-        self.editor.clear();
+            updates,
+            self.surface.take(),
+            &self.surfaces.specs,
+            &mut self.editor,
+        );
+        self.surface = Some(open);
         self.file_query.clear();
         self.results.clear();
         self.update_surface();
+        if let Some((id, scroll)) = restore_focus
+            && let Some(open) = &mut self.surface
+            && let Some(focus) = open.widgets.iter().position(|w| w.id == id)
+        {
+            open.scroll = scroll;
+            self.focus_widget(focus);
+        }
         if self.window_rows() != rows_before {
             self.apply_size();
         }
@@ -2481,6 +2559,20 @@ impl Launcher {
             }
         }
         self.invalidate();
+    }
+
+    fn back_surface(&mut self) {
+        if let Some(saved) = self.surface.as_ref().and_then(|open| open.now.as_ref())
+            && self
+                .surfaces
+                .specs
+                .get(saved.index)
+                .is_some_and(|s| s.title.eq_ignore_ascii_case("Now"))
+        {
+            self.open_surface(saved.index);
+        } else {
+            self.leave_surface();
+        }
     }
 
     /// Returns to the results the surface was opened from. Returns false if no surface is open.
@@ -2521,6 +2613,10 @@ impl Launcher {
         } else {
             surface::resolve(spec, &self.command_state, self.editor.text(), open.calendar)
         };
+        if open.now.is_some() && !matches!(self.radios.phase, surface::radios::Phase::Password(_)) {
+            let no_matches = open.widgets.is_empty() && !self.editor.text().trim().is_empty();
+            open.widgets.insert(0, surface::back_to_now(no_matches));
+        }
         open.rects = nav::layout(&open.widgets, crate::render::surface_width());
         let same = focused
             .as_ref()
@@ -2679,12 +2775,8 @@ impl Launcher {
             return true;
         }
         match vk {
-            VK_ESCAPE => {
-                self.leave_surface();
-            }
-            VK_BACK if self.editor.text().is_empty() => {
-                self.leave_surface();
-            }
+            VK_ESCAPE => self.back_surface(),
+            VK_BACK if self.editor.text().is_empty() => self.back_surface(),
             VK_RETURN => self.activate_surface(),
             VK_TAB if count > 0 => {
                 let next = if shift { focus + count - 1 } else { focus + 1 } % count;
@@ -3670,7 +3762,69 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::mouse_moved;
+    use super::{OpenSurface, mouse_moved};
+    use crate::{
+        editor::Editor,
+        surface::{Spec, Updates, resolve},
+    };
+    use leanshell_core::calendar::{Change, Date};
+
+    #[test]
+    fn now_child_restores_filter_selection_date_and_original_query() {
+        let specs: Vec<Spec> = [
+            "title = 'Now'\n[[part]]\nkind = 'sound'",
+            "title = 'Sound'",
+            "title = 'Wi-Fi'",
+            "title = 'Bluetooth'",
+        ]
+        .iter()
+        .map(|text| toml::from_str(text).unwrap())
+        .collect();
+        let today = Date::new(2028, 1, 31).unwrap();
+        for target in 1..specs.len() {
+            let mut editor = Editor::default();
+            editor.set_text("dashboard");
+            let (mut now, _) = OpenSurface::visit(0, Updates::default(), None, &specs, &mut editor);
+            assert!(editor.text().is_empty());
+            editor.set_text("sou");
+            editor.select_all();
+            now.widgets = resolve(&specs[0], &Default::default(), "sou", now.calendar);
+            now.scroll = 44.0;
+            now.calendar
+                .apply(now.calendar.view(today, 1, false), Change::NextMonth);
+
+            let (child, initial) = OpenSurface::visit(target, Updates::default(), Some(now), &specs, &mut editor);
+            assert!(initial.is_none() && child.now.is_some() && editor.text().is_empty());
+            editor.set_text("child only");
+            let (mut now, focus) = OpenSurface::visit(0, Updates::default(), Some(child), &specs, &mut editor);
+            assert_eq!(now.query, "dashboard");
+            assert!(now.now.is_none());
+            assert_eq!(focus, Some(("part:0".into(), 44.0)));
+            assert_eq!(editor.selected_text(), "sou");
+            let feb = now.calendar.view(today, 1, false);
+            assert_eq!(feb.selected, Date::new(2028, 2, 29).unwrap());
+            now.calendar.apply(feb, Change::NextMonth);
+            assert_eq!(now.calendar.view(today, 1, false).selected.day(), 31);
+        }
+    }
+
+    #[test]
+    fn direct_panels_do_not_grow_a_history_stack() {
+        let specs: Vec<Spec> = ["Sound", "Wi-Fi", "Custom"]
+            .iter()
+            .map(|title| toml::from_str(&format!("title = '{title}'")).unwrap())
+            .collect();
+        let mut filter = Editor::default();
+        filter.set_text("mixer");
+        let mut previous = None;
+        for index in [0, 1, 2, 0] {
+            let (panel, focus) = OpenSurface::visit(index, Updates::default(), previous, &specs, &mut filter);
+            assert!(focus.is_none() && panel.now.is_none() && filter.text().is_empty());
+            assert_eq!(panel.query, "mixer");
+            previous = Some(panel);
+            filter.set_text("transient");
+        }
+    }
 
     #[test]
     fn stationary_cursor_keeps_selection_across_layout_changes() {

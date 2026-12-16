@@ -18,4 +18,7 @@ kind = "bluetooth"
 kind = "volume"
 
 [[part]]
+kind = "sound"
+
+[[part]]
 kind = "media"

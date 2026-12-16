@@ -834,10 +834,7 @@ unsafe fn draw_surface(fm: &Formats, t: &mut Target, f: &Frame, s: &SurfaceFrame
                         painter.draw(detail, &fm.hint, rect(label_end, top + 11.0, end, top + 33.0), brush);
                     }
                     Input::Link { action } => {
-                        let opens_view = matches!(
-                            action,
-                            crate::search::Action::Command(crate::commands::Command::RadioView(_))
-                        );
+                        let opens_view = matches!(action, crate::search::Action::Panel(_));
                         let detail = if opens_view {
                             compose(&mut t.label, format_args!("{}  \u{203a}", widget.detail))
                         } else {

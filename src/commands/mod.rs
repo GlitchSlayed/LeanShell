@@ -78,8 +78,7 @@ pub mod glyph {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// Surface navigation and selection, handled by the launcher.
-    RadioView(bool),
+    /// Selection inside the current radio panel, handled by the launcher.
     RadioSelect(String),
     NightLight(bool),
     LightMode(bool),
@@ -405,7 +404,6 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                             | Command::Quit
                             | Command::LeanShellSettings
                             | Command::UpdateNow
-                            | Command::RadioView(_)
                             | Command::RadioSelect(_) => Ok(()),
                         }
                     };

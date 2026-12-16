@@ -41,6 +41,8 @@ These controls apply to a normal session, **not** the preview.
 | **Alt+Tab** / **Win+Tab** | Switch windows or open Task View. Tab and the mouse wheel move across pages when windows outgrow the display. |
 | **Win+Arrow** or drag to an edge | Snap a window. Automatic tiling is optional. |
 
+In **Now**, adjust the **Volume** slider directly or open **Sound** to switch outputs and adjust individual apps. Choose **‹ Back to Now**, press **Esc**, or press **Backspace** with an empty filter to return from Sound, Wi-Fi or Bluetooth. Now keeps your date and filter, and returns to the same row if it still exists. Opening a panel directly from search skips this extra step. When entering a Wi-Fi password, the first **Esc** cancels the entry.
+
 With the calendar focused and its filter empty, use **← / →** for a day, **↑ / ↓** for a week, **Page Up / Page Down** for a month and **Home** for today. **Enter** switches between week and month. **Tab** moves to other controls. The calendar shows local dates only, with no accounts or event sync.
 
 A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.
