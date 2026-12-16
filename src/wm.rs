@@ -82,8 +82,7 @@ fn draw_text(
     value: &str,
     area: D2D_RECT_F,
 ) {
-    wide.clear();
-    wide.extend(value.encode_utf16());
+    leanshell_render::text::encode_label(wide, value);
     // SAFETY: `wide` holds valid UTF-16 text for `DrawText`.
     unsafe {
         rt.DrawText(

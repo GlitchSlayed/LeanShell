@@ -22,6 +22,7 @@ use crate::util::wide;
 
 use layout::{HINT_W, ICON, ICON_X, INPUT_H, INPUT_TEXT_X, PAD, ROW_H, TEXT_X, WIDTH, input_top, row_top};
 pub use leanshell_render::layout::{self, surface_origin, surface_width};
+use leanshell_render::text::{compose, encode_label, initial, write_hint};
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
@@ -113,7 +114,9 @@ struct Target {
     query_layout: Option<CachedLayout>,
     chip_layout: Option<CachedLayout>,
     titles: Vec<Option<CachedTitle>>,
-    hint: Vec<u16>,
+    // Per-target scratch. Most frames fit without growing either buffer.
+    wide: Vec<u16>,
+    label: String,
 }
 
 pub struct Renderer {
@@ -307,7 +310,8 @@ impl Renderer {
                 query_layout: None,
                 chip_layout: None,
                 titles: Vec::new(),
-                hint: Vec::with_capacity(48),
+                wide: Vec::with_capacity(512),
+                label: String::with_capacity(128),
                 rt,
             })
         }
@@ -400,22 +404,30 @@ fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     }
 }
 
-unsafe fn draw_text(
-    rt: &ID2D1RenderTarget,
-    text: &str,
-    format: &IDWriteTextFormat,
-    r: D2D_RECT_F,
-    brush: &ID2D1SolidColorBrush,
-) {
-    unsafe {
-        rt.DrawText(
-            &wide(text),
-            format,
-            &r,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+struct TextPainter<'a> {
+    rt: &'a ID2D1RenderTarget,
+    wide: &'a mut Vec<u16>,
+}
+
+impl TextPainter<'_> {
+    fn draw(&mut self, text: &str, format: &IDWriteTextFormat, area: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        encode_label(self.wide, text);
+        self.paint(format, area, brush);
+    }
+
+    fn paint(&self, format: &IDWriteTextFormat, area: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        // SAFETY: the target and its brush are alive for this draw, and the
+        // encoded text stays borrowed until Direct2D returns from DrawText.
+        unsafe {
+            self.rt.DrawText(
+                self.wide,
+                format,
+                &area,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 }
 
@@ -428,20 +440,6 @@ unsafe fn caret_x(layout: &IDWriteTextLayout, pos: u32) -> f32 {
     x
 }
 
-fn write_hint(buffer: &mut Vec<u16>, verb: &str, more: bool) {
-    buffer.clear();
-    if !verb.is_empty() {
-        buffer.extend(verb.encode_utf16());
-        buffer.extend(" ↵".encode_utf16());
-    }
-    if more {
-        if !verb.is_empty() {
-            buffer.extend("   ".encode_utf16());
-        }
-        buffer.extend("Tab ⇥".encode_utf16());
-    }
-}
-
 unsafe fn draw_frame(
     dw: &IDWriteFactory,
     fm: &Formats,
@@ -451,6 +449,7 @@ unsafe fn draw_frame(
 ) -> Result<()> {
     unsafe {
         let rt: &ID2D1RenderTarget = &t.rt;
+        let mut painter = TextPainter { rt, wide: &mut t.wide };
         let p = f.palette;
         let width = f.content_size.map_or(rt.GetSize().width, |s| s.0);
         let brush = &t.brush;
@@ -464,12 +463,12 @@ unsafe fn draw_frame(
         rt.SetTransform(&Matrix3x2::translation(ox, oy + input_y));
         let mid = INPUT_H / 2.0;
         brush.SetColor(&p.placeholder);
-        draw_text(rt, "\u{E721}", &fm.search_glyph, rect(16.0, 0.0, 44.0, INPUT_H), brush);
+        painter.draw("\u{E721}", &fm.search_glyph, rect(16.0, 0.0, 44.0, INPUT_H), brush);
 
         let mut text_x = INPUT_TEXT_X;
         if let Some(chip) = f.chip {
-            let label = format!("{chip} \u{203A}");
-            let layout = cached_layout(&mut t.chip_layout, dw, &fm.hint, &label, 240.0, INPUT_H)?;
+            let label = compose(&mut t.label, format_args!("{chip} \u{203A}"));
+            let layout = cached_layout(&mut t.chip_layout, dw, &fm.hint, label, 240.0, INPUT_H)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let chip_w = metrics.width + 16.0;
@@ -479,9 +478,8 @@ unsafe fn draw_frame(
                 brush,
             );
             brush.SetColor(&p.text);
-            draw_text(
-                rt,
-                &label,
+            painter.draw(
+                label,
                 &fm.hint,
                 rect(text_x + 8.0, mid - 12.0, text_x + chip_w - 8.0, mid + 12.0),
                 brush,
@@ -493,13 +491,7 @@ unsafe fn draw_frame(
         let mut caret_at = text_x;
         if f.text.is_empty() {
             *input_scroll = 0.0;
-            draw_text(
-                rt,
-                f.placeholder,
-                &fm.query,
-                rect(text_x, 0.0, text_right, INPUT_H),
-                brush,
-            );
+            painter.draw(f.placeholder, &fm.query, rect(text_x, 0.0, text_right, INPUT_H), brush);
         } else {
             let layout = cached_layout(&mut t.query_layout, dw, &fm.query, f.text, 100_000.0, INPUT_H)?;
             let caret = caret_x(&layout, f.caret);
@@ -582,14 +574,9 @@ unsafe fn draw_frame(
                     rt.FillRoundedRectangle(&rounded(icon_rect, 7.0), brush);
                     match item.kind {
                         Kind::App if item.glyph.is_none() => {
-                            let letter = item
-                                .title
-                                .chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_default();
+                            let letter = initial(&mut t.label, &item.title);
                             brush.SetColor(&p.subtext);
-                            draw_text(rt, &letter, &fm.letter, icon_rect, brush);
+                            painter.draw(letter, &fm.letter, icon_rect, brush);
                         }
                         kind => {
                             let glyph = item.glyph.unwrap_or(match kind {
@@ -600,7 +587,7 @@ unsafe fn draw_frame(
                                 Kind::Shell => "\u{E756}",
                                 _ => "\u{E774}",
                             });
-                            draw_text(rt, glyph, &fm.glyph, icon_rect, accent);
+                            painter.draw(glyph, &fm.glyph, icon_rect, accent);
                         }
                     }
                 }
@@ -652,8 +639,7 @@ unsafe fn draw_frame(
                 );
                 if !item.subtitle.is_empty() {
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &item.subtitle,
                         &fm.subtitle,
                         rect(TEXT_X, mid + 1.0, text_right, mid + 18.0),
@@ -663,15 +649,8 @@ unsafe fn draw_frame(
 
                 if selected && (more || !item.enter_label().is_empty()) {
                     brush.SetColor(&p.subtext);
-                    write_hint(&mut t.hint, item.enter_label(), more);
-                    rt.DrawText(
-                        &t.hint,
-                        &fm.hint,
-                        &rect(text_right, top, width - PAD - 14.0, top + ROW_H),
-                        brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    write_hint(painter.wide, item.enter_label(), more);
+                    painter.paint(&fm.hint, rect(text_right, top, width - PAD - 14.0, top + ROW_H), brush);
                 }
             }
 
@@ -711,6 +690,7 @@ unsafe fn draw_surface(
 ) -> Result<()> {
     unsafe {
         let rt: &ID2D1RenderTarget = &t.rt;
+        let mut painter = TextPainter { rt, wide: &mut t.wide };
         let p = f.palette;
         let brush = &t.brush;
         let accent = &t.accent;
@@ -723,8 +703,7 @@ unsafe fn draw_surface(
         );
         if s.widgets.is_empty() {
             brush.SetColor(&p.subtext);
-            draw_text(
-                rt,
+            painter.draw(
                 "Nothing matches",
                 &fm.small,
                 rect(ox, oy, ox + surface_width(), oy + 48.0),
@@ -759,16 +738,14 @@ unsafe fn draw_surface(
                 let end = right - 12.0;
                 if widget.footer {
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.label,
                         &fm.title,
                         rect(left + 12.0, top + 11.0, end, top + 33.0),
                         brush,
                     );
                     if !widget.detail.is_empty() {
-                        draw_text(
-                            rt,
+                        painter.draw(
                             &widget.detail,
                             &fm.subtitle,
                             rect(left + 12.0, top + 35.0, end, top + 57.0),
@@ -779,8 +756,7 @@ unsafe fn draw_surface(
                 }
                 let label_end = left + r.w * 0.48;
                 brush.SetColor(&p.text);
-                draw_text(
-                    rt,
+                painter.draw(
                     &widget.label,
                     &fm.title,
                     rect(left + 12.0, top + 11.0, label_end, top + 33.0),
@@ -789,8 +765,7 @@ unsafe fn draw_surface(
                 brush.SetColor(&p.subtext);
                 match &widget.input {
                     Input::Toggle { on, .. } => {
-                        draw_text(
-                            rt,
+                        painter.draw(
                             &widget.detail,
                             &fm.hint,
                             rect(label_end, top + 11.0, end - 48.0, top + 33.0),
@@ -816,17 +791,11 @@ unsafe fn draw_surface(
                     }
                     Input::Info { value } => {
                         let detail = if widget.detail.is_empty() {
-                            value.clone()
+                            value.as_str()
                         } else {
-                            format!("{} \u{b7} {value}", widget.detail)
+                            compose(&mut t.label, format_args!("{} \u{b7} {value}", widget.detail))
                         };
-                        draw_text(
-                            rt,
-                            &detail,
-                            &fm.hint,
-                            rect(label_end, top + 11.0, end, top + 33.0),
-                            brush,
-                        );
+                        painter.draw(detail, &fm.hint, rect(label_end, top + 11.0, end, top + 33.0), brush);
                     }
                     Input::Link { action } => {
                         let opens_view = matches!(
@@ -834,17 +803,11 @@ unsafe fn draw_surface(
                             crate::search::Action::Command(crate::commands::Command::RadioView(_))
                         );
                         let detail = if opens_view {
-                            format!("{}  \u{203a}", widget.detail)
+                            compose(&mut t.label, format_args!("{}  \u{203a}", widget.detail))
                         } else {
-                            widget.detail.clone()
+                            &widget.detail
                         };
-                        draw_text(
-                            rt,
-                            &detail,
-                            &fm.hint,
-                            rect(label_end, top + 11.0, end, top + 33.0),
-                            brush,
-                        );
+                        painter.draw(detail, &fm.hint, rect(label_end, top + 11.0, end, top + 33.0), brush);
                     }
                     _ => {}
                 }
@@ -857,8 +820,7 @@ unsafe fn draw_surface(
                         None,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         password,
                         &fm.subtitle,
                         rect(left + 22.0, top + 51.0, end - 10.0, top + 75.0),
@@ -889,13 +851,7 @@ unsafe fn draw_surface(
                 );
             } else {
                 brush.SetColor(&p.subtext);
-                draw_text(
-                    rt,
-                    widget.glyph,
-                    &fm.glyph,
-                    icon_rect,
-                    if active { accent } else { brush },
-                );
+                painter.draw(widget.glyph, &fm.glyph, icon_rect, if active { accent } else { brush });
             }
             let text_x = left + 48.0;
 
@@ -903,20 +859,18 @@ unsafe fn draw_surface(
                 Input::Info { value } => {
                     brush.SetColor(&p.subtext);
                     let label = if widget.detail.is_empty() {
-                        widget.label.clone()
+                        widget.label.as_str()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        compose(&mut t.label, format_args!("{} · {}", widget.label, widget.detail))
                     };
-                    draw_text(
-                        rt,
-                        &label,
+                    painter.draw(
+                        label,
                         &fm.subtitle,
                         rect(text_x, top + 10.0, right - 12.0, top + 28.0),
                         brush,
                     );
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         value,
                         &fm.value,
                         rect(text_x, top + 28.0, right - 12.0, top + 60.0),
@@ -926,16 +880,14 @@ unsafe fn draw_surface(
                 Input::Toggle { on, .. } => {
                     let switch_right = right - 14.0;
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.label,
                         &fm.title,
                         rect(text_x, top + 13.0, switch_right - 46.0, top + 33.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.detail,
                         &fm.subtitle,
                         rect(text_x, top + 35.0, switch_right - 46.0, top + 53.0),
@@ -962,24 +914,22 @@ unsafe fn draw_surface(
                 }
                 Input::Slider { value, muted, .. } => {
                     let label = if *muted {
-                        format!("{} · Muted", widget.label)
+                        compose(&mut t.label, format_args!("{} · Muted", widget.label))
                     } else if widget.detail.is_empty() {
-                        widget.label.clone()
+                        widget.label.as_str()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        compose(&mut t.label, format_args!("{} · {}", widget.label, widget.detail))
                     };
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
-                        &label,
+                    painter.draw(
+                        label,
                         &fm.title,
                         rect(text_x, top + 8.0, right - 64.0, top + 28.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
-                        &format!("{value}%"),
+                    painter.draw(
+                        compose(&mut t.label, format_args!("{value}%")),
                         &fm.hint,
                         rect(right - 64.0, top + 8.0, right - 16.0, top + 28.0),
                         brush,
@@ -1008,8 +958,7 @@ unsafe fn draw_surface(
                 }
                 Input::Choice { options, selected } => {
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.label,
                         &fm.title,
                         rect(text_x, top + 14.0, right - 12.0, top + 34.0),
@@ -1032,10 +981,10 @@ unsafe fn draw_surface(
                         );
                         let text = rect(c.left + 8.0, c.top, c.right - 8.0, c.bottom);
                         if stop == *selected {
-                            draw_text(rt, name, &fm.small, text, accent);
+                            painter.draw(name, &fm.small, text, accent);
                         } else {
                             brush.SetColor(&p.text);
-                            draw_text(rt, name, &fm.small, text, brush);
+                            painter.draw(name, &fm.small, text, brush);
                         }
                         stops.push((
                             index,
@@ -1053,16 +1002,14 @@ unsafe fn draw_surface(
                     let buttons_w = buttons.len() as f32 * 40.0;
                     let text_right = right - 16.0 - buttons_w;
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.label,
                         &fm.title,
                         rect(text_x, top + 12.0, text_right, top + 32.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.detail,
                         &fm.subtitle,
                         rect(text_x, top + 33.0, text_right, top + 51.0),
@@ -1084,7 +1031,7 @@ unsafe fn draw_surface(
                             );
                         }
                         brush.SetColor(&p.text);
-                        draw_text(rt, glyph, &fm.glyph, button, brush);
+                        painter.draw(glyph, &fm.glyph, button, brush);
                         stops.push((
                             index,
                             stop,
@@ -1099,24 +1046,21 @@ unsafe fn draw_surface(
                 }
                 Input::Link { .. } => {
                     brush.SetColor(&p.text);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.label,
                         &fm.title,
                         rect(text_x, top + 13.0, right - 32.0, top + 33.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         &widget.detail,
                         &fm.subtitle,
                         rect(text_x, top + 35.0, right - 32.0, top + 53.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
+                    painter.draw(
                         "\u{E76C}",
                         &fm.glyph,
                         rect(right - 28.0, top + 22.0, right - 12.0, top + 42.0),
@@ -1175,25 +1119,4 @@ pub(crate) unsafe fn bitmap(
     }
     cache.insert(key.to_string(), bitmap.clone());
     Some(bitmap)
-}
-
-#[cfg(test)]
-mod hint_tests {
-    use super::write_hint;
-
-    #[test]
-    fn action_hint_reuses_storage_without_stale_or_unavailable_keys() {
-        let mut hint = Vec::with_capacity(48);
-        for (verb, more, expected) in [
-            ("Switch", true, "Switch ↵   Tab ⇥"),
-            ("Open", false, "Open ↵"),
-            ("", true, "Tab ⇥"),
-            ("", false, ""),
-            ("Theme", false, "Theme ↵"),
-        ] {
-            write_hint(&mut hint, verb, more);
-            assert_eq!(String::from_utf16(&hint).unwrap(), expected);
-            assert_eq!(hint.capacity(), 48);
-        }
-    }
 }

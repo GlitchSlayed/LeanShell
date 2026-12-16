@@ -6,6 +6,7 @@
 pub mod color;
 pub mod frame;
 pub mod layout;
+pub mod text;
 
 pub use color::{BRAND, Color, Palette};
 pub use frame::{Frame, SurfaceFrame, SurfaceWidgetDescription};
