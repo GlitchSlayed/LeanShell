@@ -2099,8 +2099,8 @@ impl Launcher {
     }
 
     fn drain_command_events(&mut self) {
-        let mut changed = self.radios.wifi.is_some();
-        self.radios.take();
+        let radio_changed = self.radios.take();
+        let mut changed = false;
         while let Ok(event) = self.command_events.try_recv() {
             match event {
                 commands::Event::State(state, icons, ran, sources) => {
@@ -2126,7 +2126,12 @@ impl Launcher {
                 commands::Event::Failed(error) => tray::notify(self.hwnd, crate::channel::NAME, &error, true),
             }
         }
-        if changed && self.visible {
+        if self.radios.wifi.is_some() {
+            // Dedicated radio panels never draw the launcher's other providers.
+            if radio_changed && self.visible {
+                self.update_surface();
+            }
+        } else if changed && self.visible {
             let selected = self.selected;
             self.update_results();
             self.move_selection(selected as isize, false);
@@ -3031,9 +3036,11 @@ impl Launcher {
             return;
         };
         if self.radios.wifi.is_some() {
-            self.radios.take();
-            self.radios.refresh(self.hwnd, WM_APP_COMMANDS);
-            self.update_surface();
+            let changed = self.radios.take();
+            // Always service a queued request, even when take consumed a reply.
+            if self.radios.refresh(self.hwnd, WM_APP_COMMANDS) || changed {
+                self.update_surface();
+            }
             return;
         }
         if open.updates.sources.is_empty() {

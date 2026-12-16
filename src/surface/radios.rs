@@ -153,18 +153,28 @@ impl Panel {
         }
         self.refresh(hwnd, message);
     }
-    pub fn refresh(&mut self, hwnd: HWND, message: u32) {
+    /// Starting a background read keeps the last snapshot in view. Only a
+    /// synchronous failure changes the UI before a reply arrives.
+    pub fn refresh(&mut self, hwnd: HWND, message: u32) -> bool {
         if self.pending.is_some() {
-            return;
+            return false;
         }
-        if let Some(on) = self.queued_power.take() {
-            if let Some(access) = self.access.take() {
-                self.start(Job::Power(on, access), hwnd, message);
-            }
+        let job = if let Some(on) = self.queued_power.take() {
+            let Some(access) = self.access.take() else {
+                return false;
+            };
+            Job::Power(on, access)
         } else if self.wifi.is_some() && self.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-            let scan = self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
-            self.start(if scan { Job::Scan } else { Job::Read }, hwnd, message);
-        }
+            if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                Job::Scan
+            } else {
+                Job::Read
+            }
+        } else {
+            return false;
+        };
+        self.start(job, hwnd, message);
+        self.pending.is_none()
     }
     pub fn start(&mut self, job: Job, hwnd: HWND, message: u32) {
         if self.pending.is_some() {
@@ -264,35 +274,58 @@ impl Panel {
         self.queued_power = None;
         self.on = self.confirmed_on;
     }
-    pub fn take(&mut self) {
-        let Some(rx) = &self.pending else { return };
+    /// A timer and a posted completion can both wake the window. Consume a
+    /// reply once and tell the caller only when visible state can change.
+    pub fn take(&mut self) -> bool {
+        self.take_with(Instant::now)
+    }
+
+    fn take_with(&mut self, clock: impl FnOnce() -> Instant) -> bool {
+        let Some(rx) = &self.pending else { return false };
+        let now = clock();
         let reading = match rx.try_recv() {
             Ok(reading) => reading,
             Err(mpsc::TryRecvError::Empty) => {
-                if self.last.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+                if self
+                    .last
+                    .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(30))
+                {
+                    // Keep the receiver for a late reply without re-reporting
+                    // the timeout on every tick or starting overlapping work.
+                    self.last = None;
                     self.error = Some("Windows did not respond. Reopen this view to retry.".into());
                     self.phase.finish(Some("Windows did not respond in time."));
                     if self.power.is_some() {
                         self.on = self.confirmed_on;
                     }
+                    return true;
                 }
-                return;
+                return false;
             }
             Err(_) => {
                 self.pending = None;
                 self.clear_selection();
                 self.error = Some("Radio worker stopped. Try again.".into());
                 self.fail_power();
-                return;
+                return true;
             }
         };
         self.pending = None;
-        self.last = Some(Instant::now());
+        self.last = Some(now);
         self.confirmed_on = reading.on;
+        let first = !self.read;
         self.read = true;
         if self.queued_power.is_some() {
-            return;
+            return false;
         }
+        let changed = first
+            || self.power.is_some()
+            || self.on != reading.on
+            || self.networks != reading.networks
+            || self.devices != reading.devices
+            || self.error.as_ref() != reading.result.as_ref().err()
+            || matches!(self.phase, Phase::Pending(_))
+            || (!reading.on && !matches!(self.phase, Phase::Idle));
         self.power = None;
         self.on = reading.on;
         // Never leave an invisible editor active if its network vanishes.
@@ -314,6 +347,7 @@ impl Panel {
                 self.error = Some(error);
             }
         }
+        changed || lost_target
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
@@ -424,7 +458,7 @@ impl Panel {
                     Command::RadioSelect(d.id.clone()),
                 ));
             }
-            if self.devices.is_empty() && !self.busy() {
+            if self.devices.is_empty() && self.read && self.power.is_none() {
                 widgets.push(Widget::new(
                     "No paired devices",
                     "Add a device below",
@@ -520,7 +554,7 @@ mod tests {
             signal: Some(80),
         }
     }
-    fn deliver(panel: &mut Panel, on: bool, result: Result<(), String>) {
+    fn deliver(panel: &mut Panel, on: bool, result: Result<(), String>) -> bool {
         let (tx, rx) = mpsc::channel();
         panel.pending = Some(rx);
         tx.send(Reading {
@@ -530,8 +564,62 @@ mod tests {
             result,
         })
         .unwrap();
-        panel.take();
+        panel.take()
     }
+
+    #[test]
+    fn unchanged_snapshots_do_not_rebuild_radio_rows() {
+        let mut panel = Panel::default();
+        panel.wifi = Some(false);
+        assert!(!panel.take());
+        assert!(deliver(&mut panel, true, Ok(())));
+        let original = panel.widgets("");
+        assert_eq!(original[1].label, "No paired devices");
+        let (sender, receiver) = mpsc::channel();
+        panel.pending = Some(receiver);
+        assert!(!panel.take());
+        assert_eq!(panel.widgets(""), original);
+        drop(sender);
+        assert!(panel.take());
+        assert!(panel.error.is_some());
+        assert!(deliver(&mut panel, true, Ok(())));
+        for _ in 0..100 {
+            assert!(!deliver(&mut panel, true, Ok(())));
+        }
+        assert!(deliver(&mut panel, false, Ok(())));
+        assert!(deliver(&mut panel, false, Err("Denied".into())));
+        assert!(!deliver(&mut panel, false, Err("Denied".into())));
+        assert!(deliver(&mut panel, false, Ok(())));
+        panel.phase = Phase::Pending("sample".into());
+        assert!(deliver(&mut panel, false, Ok(())));
+        assert_eq!(panel.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn a_slow_reply_can_recover_without_repeated_timeout_redraws() {
+        let mut panel = Panel::default();
+        panel.wifi = Some(true);
+        let (sender, receiver) = mpsc::channel();
+        panel.pending = Some(receiver);
+        let start = Instant::now();
+        panel.last = Some(start);
+        assert!(!panel.take_with(|| start + Duration::from_secs(30)));
+        assert!(panel.take_with(|| start + Duration::from_secs(31)));
+        assert!(panel.busy() && panel.error.is_some());
+        assert!(!panel.take_with(|| start + Duration::from_secs(32)));
+        sender
+            .send(Reading {
+                on: true,
+                networks: None,
+                devices: Vec::new(),
+                result: Ok(()),
+            })
+            .unwrap();
+        assert!(panel.take());
+        assert!(!panel.busy() && panel.error.is_none());
+        assert!(!panel.take());
+    }
+
     #[test]
     fn both_headers_are_first_focus_target_and_keep_target_while_pending() {
         for wifi in [true, false] {

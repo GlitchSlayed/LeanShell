@@ -92,3 +92,15 @@ These are **calls to test doubles**, not Windows timings or measured power savin
 The other full-read functions are Night Light, color mode and the open-window list. A function can make several OS calls. The table excludes icon decoding and control actions. A queued full refresh or an action still requests the complete snapshot. Leaving a live device panel refreshes the launcher once. The dedicated Wi-Fi and Bluetooth panels keep their own workers.
 
 Run `cargo test --locked -p leanshell-core command::refresh` for all 262,144 ordered pairs of request sets and `cargo test --locked -p leanshell-core icons::tests` for independent window and mixer icon lifetimes. On Windows, `cargo test --locked -p leanshell time_and_device_work_follow_the_visible_controls` checks the actual built-in TOML files. Use the [VM checklist](../docs/vm-testing.md) for behavior that needs real devices.
+
+### Dedicated Wi-Fi and Bluetooth lists
+
+A Linux harness compared [the previous radio view](https://github.com/GlitchSlayed/LeanShell/commit/c35ae0c4c7078f5fbd3c27436dc4a4ee9b7b88e4) and the [current worker](../src/surface/radios.rs) with a synthetic clock. It called the visible panel timer once per simulated second for an hour and immediately delivered each mock completion. Both versions requested 360 scan jobs and 1,440 ordinary reads. No real adapter or Windows desktop was used.
+
+| Fixture | Previous widget-list rebuilds | New |
+| --- | ---: | ---: |
+| One never-changing Wi-Fi snapshot | 5,400 | 1 |
+| One signal value for each ten-minute interval | 5,400 | 6 |
+| 10,000 further wakes without a reply or a state change | 10,000 | 0 |
+
+The first two rows include the initial reply. These counts measure list reconstruction, **not** paints, system calls, processor utilization or battery life. The read schedule does not change. A real provider can return different values at every read. The tests in `src/surface/radios.rs` also cover a dropped sender, a delayed reply after a timeout, external power changes and active selection. In Windows, verify that a Bluetooth list with no paired devices stays steady as background reads finish and that newly visible devices still appear.
