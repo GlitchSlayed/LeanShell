@@ -226,12 +226,21 @@ impl NameMatcher {
         }
     }
 
+    /// Scores `text` against `pattern`. Returns `None` for no match or a
+    /// scattered match; otherwise the score and the UTF-16 highlight ranges.
     pub fn score(&mut self, pattern: &Pattern, text: &str) -> Option<(u32, Vec<(u32, u32)>)> {
+        self.score_words(pattern, text, 1)
+    }
+
+    /// Like [`NameMatcher::score`], but each of `words` query words may match
+    /// inside a word once, as file names often hide words mid-word
+    /// (`2024 report` in `Q32024_bugreporting.pdf`).
+    pub fn score_words(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, Vec<(u32, u32)>)> {
         self.indices.clear();
         let score = pattern.indices(haystack(text, &mut self.buf), &mut self.matcher, &mut self.indices)?;
         self.indices.sort_unstable();
         self.indices.dedup();
-        is_clean_match(text, &self.indices).then(|| (score, utf16_ranges(text, &self.indices)))
+        clean_runs(text, &self.indices, words.max(1)).then(|| (score, utf16_ranges(text, &self.indices)))
     }
 }
 
@@ -265,18 +274,8 @@ impl Searcher {
 
         if query.is_empty() {
             if config.show_recent {
-                let mut recent: Vec<_> = apps
-                    .iter()
-                    .map(|app| (history.boost(&app.id, now), app))
-                    .filter(|(boost, _)| *boost > 0)
-                    .collect();
-                recent.sort_by_key(|&(boost, _)| std::cmp::Reverse(boost));
-                results.extend(
-                    recent
-                        .into_iter()
-                        .take(config.max_results)
-                        .map(|(_, app)| app_result(app, Vec::new())),
-                );
+                results
+                    .extend(recent_apps(apps, history, now, config.max_results).map(|app| app_result(app, Vec::new())));
             }
             return results;
         }
@@ -322,6 +321,28 @@ impl Searcher {
             ));
         }
 
+        for (app, highlights) in self.ranked_apps(query, apps, history, now) {
+            results.push(app_result(app, highlights));
+        }
+
+        results.push(ResultItem::new(
+            Kind::Web,
+            format!("Search the web for \u{201C}{query}\u{201D}"),
+            host(&config.search_url).unwrap_or("Web search"),
+            Action::Open(config.search_url.replace("{query}", &url_encode(query))),
+        ));
+        results
+    }
+
+    /// Rank once for both the portable model and native Windows actions.
+    /// The caller only constructs its own result type for the visible candidates.
+    pub fn ranked_apps<'a>(
+        &mut self,
+        query: &str,
+        apps: &'a [AppEntry],
+        history: &History,
+        now: u64,
+    ) -> impl Iterator<Item = (&'a AppEntry, Vec<(u32, u32)>)> {
         let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
         let lower = query.to_lowercase();
         let mut scored: Vec<_> = apps
@@ -356,18 +377,26 @@ impl Searcher {
                 .then(b.1.cmp(&a.1))
                 .then(a.2.name.len().cmp(&b.2.name.len()))
         });
-        for (_, _, app, highlights) in scored.into_iter().take(MAX_APP_RESULTS) {
-            results.push(app_result(app, highlights));
-        }
-
-        results.push(ResultItem::new(
-            Kind::Web,
-            format!("Search the web for \u{201C}{query}\u{201D}"),
-            host(&config.search_url).unwrap_or("Web search"),
-            Action::Open(config.search_url.replace("{query}", &url_encode(query))),
-        ));
-        results
+        scored
+            .into_iter()
+            .take(MAX_APP_RESULTS)
+            .map(|(_, _, app, highlights)| (app, highlights))
     }
+}
+
+pub fn recent_apps<'a>(
+    apps: &'a [AppEntry],
+    history: &History,
+    now: u64,
+    limit: usize,
+) -> impl Iterator<Item = &'a AppEntry> {
+    let mut recent: Vec<_> = apps
+        .iter()
+        .map(|app| (history.boost(&app.id, now), app))
+        .filter(|(boost, _)| *boost > 0)
+        .collect();
+    recent.sort_by_key(|&(boost, _)| std::cmp::Reverse(boost));
+    recent.into_iter().take(limit).map(|(_, app)| app)
 }
 
 pub fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
@@ -394,6 +423,7 @@ pub fn file_result(hit: FileHit) -> ResultItem {
     item
 }
 
+/// Match by Unicode scalar, not grapheme: DirectWrite offsets are computed from these same scalars.
 fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
     if text.is_ascii() {
         Utf32Str::Ascii(text.as_bytes())
@@ -405,6 +435,10 @@ fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
 }
 
 pub fn is_clean_match(text: &str, char_indices: &[u32]) -> bool {
+    clean_runs(text, char_indices, 1)
+}
+
+fn clean_runs(text: &str, char_indices: &[u32], allowed: usize) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let word_start = |i: usize| {
         i == 0 || !chars[i - 1].is_alphanumeric() || (chars[i - 1].is_lowercase() && chars[i].is_uppercase())
@@ -415,7 +449,7 @@ pub fn is_clean_match(text: &str, char_indices: &[u32]) -> bool {
         .filter(|&(n, &i)| n == 0 || char_indices[n - 1] + 1 != i)
         .filter(|&(_, &i)| !word_start(i as usize))
         .count();
-    mid_word_runs <= 1
+    mid_word_runs <= allowed
 }
 
 pub fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
@@ -470,6 +504,16 @@ pub fn url_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_names_allow_one_mid_word_match_per_word() {
+        let mut matcher = NameMatcher::new();
+        let pattern = Pattern::parse("2024 report", CaseMatching::Ignore, Normalization::Smart);
+        assert!(matcher.score(&pattern, "Q32024_bugreporting.pdf").is_none());
+        assert!(matcher.score_words(&pattern, "Q32024_bugreporting.pdf", 2).is_some());
+        let scattered = Pattern::parse("rpt", CaseMatching::Ignore, Normalization::Smart);
+        assert!(matcher.score_words(&scattered, "bugreporting.pdf", 1).is_none());
+    }
+
     fn app(name: &str) -> AppEntry {
         AppEntry {
             aliases: Vec::new(),
@@ -477,6 +521,76 @@ mod tests {
             id: name.into(),
             path: None,
         }
+    }
+
+    #[test]
+    fn keeps_first_forty_in_tie_order_even_when_late_matches_win() {
+        let mut apps: Vec<_> = (0..200)
+            .map(|i| AppEntry {
+                id: format!("tie-{i}"),
+                ..app("Code Tool")
+            })
+            .collect();
+        apps.push(app("Code"));
+        apps.push(AppEntry {
+            aliases: vec!["code".into()],
+            ..app("Editor")
+        });
+        let mut history = History::default();
+        history.record("tie-199", 1000);
+        let mut searcher = Searcher::new();
+        let ranked: Vec<_> = searcher.ranked_apps("code", &apps, &history, 1000).collect();
+        assert_eq!(ranked.len(), MAX_APP_RESULTS);
+        assert_eq!(ranked[0].0.id, "Code");
+        assert_eq!(ranked[0].1, [(0, 4)]);
+        assert_eq!(ranked[1].0.id, "Editor");
+        assert!(ranked[1].1.is_empty());
+        assert_eq!(ranked[2].0.id, "tie-199");
+        for (i, (entry, _)) in ranked[3..].iter().enumerate() {
+            assert_eq!(entry.id, format!("tie-{i}"));
+        }
+    }
+
+    #[test]
+    fn recent_history_respects_limit_and_input_order_for_equal_boosts() {
+        let apps = [app("Zebra"), app("Mail"), app("Clock"), app("Unseen")];
+        let mut history = History::default();
+        for entry in &apps[..3] {
+            history.record(&entry.id, 42);
+        }
+        history.record("Clock", 42);
+        assert_eq!(recent_apps(&apps, &history, 42, 0).count(), 0);
+        let titles = |n| {
+            recent_apps(&apps, &history, 42, n)
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(2), ["Clock", "Zebra"]);
+        assert_eq!(titles(10), ["Clock", "Zebra", "Mail"]);
+    }
+
+    #[test]
+    fn retains_name_highlights_on_alias_ties_and_handles_non_bmp_prefixes() {
+        let apps = [
+            AppEntry {
+                aliases: vec!["code".into()],
+                ..app("Code")
+            },
+            app("🎥 Capture"),
+            app("e\u{301}ab"),
+            app("Café Tools"),
+            app("日本語 Editor"),
+        ];
+        let mut searcher = Searcher::new();
+        let mut first = |query| {
+            let result = searcher.search(query, &apps, &History::default(), &Config::default(), 0);
+            result[0].highlights.clone()
+        };
+        assert_eq!(first("CODE"), [(0, 4)]);
+        assert_eq!(first("capture"), [(3, 7)]);
+        assert_eq!(first("ab"), [(2, 2)]);
+        assert_eq!(first("cafe"), [(0, 4)]);
+        assert_eq!(first("editor"), [(4, 6)]);
     }
 
     #[test]

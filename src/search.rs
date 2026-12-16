@@ -1,7 +1,7 @@
 //! Ranks app, file, calculator, URL, command and web search results.
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
+pub use leanshell_core::search::{Kind, NameMatcher};
+use leanshell_core::search::{Searcher as CoreSearcher, as_url, host, recent_apps, url_encode};
 
 use crate::calc;
 use crate::commands::Command;
@@ -11,35 +11,8 @@ use crate::history::History;
 use crate::indexer::AppEntry;
 use crate::util;
 
-const MAX_APP_RESULTS: usize = 40;
 /// Shortest query that also searches files when it has no `?` prefix.
 const MIN_MIXED_FILE_QUERY: usize = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    App,
-    File,
-    Folder,
-    Calc,
-    Url,
-    Shell,
-    Web,
-    /// A built-in command, such as Wi-Fi.
-    Command,
-}
-
-impl Kind {
-    /// Enter action shown beside the selected result.
-    pub fn verb(self) -> &'static str {
-        match self {
-            Kind::App | Kind::File | Kind::Folder | Kind::Url => "Open",
-            Kind::Calc => "Copy",
-            Kind::Shell => "Run",
-            Kind::Web => "Search",
-            Kind::Command => "Run",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -228,48 +201,14 @@ impl<'a> FileScope<'a> {
     }
 }
 
-/// Fuzzy name matching shared by app and file search.
-pub struct NameMatcher {
-    matcher: Matcher,
-    buf: Vec<char>,
-    indices: Vec<u32>,
-}
-
-impl NameMatcher {
-    pub fn new() -> Self {
-        Self {
-            matcher: Matcher::new(MatcherConfig::DEFAULT),
-            buf: Vec::new(),
-            indices: Vec::new(),
-        }
-    }
-
-    /// Scores `text` against `pattern`. Returns `None` for no match or a
-    /// scattered match; otherwise the score and the UTF-16 highlight ranges.
-    pub fn score(&mut self, pattern: &Pattern, text: &str) -> Option<(u32, Vec<(u32, u32)>)> {
-        self.score_words(pattern, text, 1)
-    }
-
-    /// Like [`NameMatcher::score`], but each of `words` query words may match
-    /// inside a word once, as file names often hide words mid-word
-    /// (`2024 report` in `Q32024_bugreporting.pdf`).
-    pub fn score_words(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, Vec<(u32, u32)>)> {
-        self.indices.clear();
-        let score = pattern.indices(haystack(text, &mut self.buf), &mut self.matcher, &mut self.indices)?;
-        self.indices.sort_unstable();
-        self.indices.dedup();
-        is_clean_match(text, &self.indices, words.max(1)).then(|| (score, utf16_ranges(text, &self.indices)))
-    }
-}
-
 pub struct Searcher {
-    names: NameMatcher,
+    core: CoreSearcher,
 }
 
 impl Searcher {
     pub fn new() -> Self {
         Self {
-            names: NameMatcher::new(),
+            core: CoreSearcher::new(),
         }
     }
 
@@ -280,17 +219,9 @@ impl Searcher {
 
         if query.is_empty() {
             if config.show_recent {
-                let mut recent: Vec<_> = apps
-                    .iter()
-                    .map(|app| (history.boost(&app.id, now), app))
-                    .filter(|(boost, _)| *boost > 0)
-                    .collect();
-                recent.sort_by_key(|&(boost, _)| std::cmp::Reverse(boost));
                 results.extend(
-                    recent
-                        .into_iter()
-                        .take(config.max_results)
-                        .map(|(_, app)| app_result(app, Vec::new())),
+                    recent_apps(apps, history.as_core(), now, config.max_results)
+                        .map(|app| app_result(app, Vec::new())),
                 );
             }
             return results;
@@ -338,41 +269,7 @@ impl Searcher {
             ));
         }
 
-        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-        let lower = query.to_lowercase();
-        let mut scored: Vec<_> = apps
-            .iter()
-            .filter_map(|app| {
-                let name = app.name.to_lowercase();
-                let mut best = self.names.score(&pattern, &app.name).map(|(score, highlights)| {
-                    (
-                        name == lower,
-                        score + if name.starts_with(&lower) { 40 } else { 0 },
-                        highlights,
-                    )
-                });
-                // Aliases are literal prefixes only: no fuzzy path/extension matches.
-                for alias in &app.aliases {
-                    if !alias.starts_with(&lower) {
-                        continue;
-                    }
-                    if let Some((score, _)) = self.names.score(&pattern, alias) {
-                        let candidate = (alias == &lower, score + 40, Vec::new());
-                        if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
-                            best = Some(candidate);
-                        }
-                    }
-                }
-                let (exact, score, highlights) = best?;
-                Some((exact, score + history.boost(&app.id, now), app, highlights))
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then(a.2.name.len().cmp(&b.2.name.len()))
-        });
-        for (_, _, app, highlights) in scored.into_iter().take(MAX_APP_RESULTS) {
+        for (app, highlights) in self.core.ranked_apps(query, apps, history.as_core(), now) {
             results.push(app_result(app, highlights));
         }
 
@@ -410,86 +307,11 @@ pub fn file_result(hit: FileHit) -> ResultItem {
     item
 }
 
-/// Uses `char` indices to match `text.chars()` when computing highlights.
-/// `Utf32Str::new` uses grapheme indices, which differ for combining marks.
-fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
-    if text.is_ascii() {
-        Utf32Str::Ascii(text.as_bytes())
-    } else {
-        buf.clear();
-        buf.extend(text.chars());
-        Utf32Str::Unicode(buf)
-    }
-}
-
-/// Allows at most `allowed` groups of consecutive matched characters to start
-/// within a word. Accepts `vsc` for Visual Studio Code; rejects `code` for Recorder.
-fn is_clean_match(text: &str, char_indices: &[u32], allowed: usize) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let word_start = |i: usize| {
-        i == 0 || !chars[i - 1].is_alphanumeric() || (chars[i - 1].is_lowercase() && chars[i].is_uppercase())
-    };
-    let mid_word_runs = char_indices
-        .iter()
-        .enumerate()
-        .filter(|&(n, &i)| n == 0 || char_indices[n - 1] + 1 != i)
-        .filter(|&(_, &i)| !word_start(i as usize))
-        .count();
-    mid_word_runs <= allowed
-}
-
-/// DirectWrite needs UTF-16 ranges rather than the matcher's `char` indices.
-fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    let mut wanted = char_indices.iter().peekable();
-    let mut offset = 0u32;
-    for (i, c) in text.chars().enumerate() {
-        let len = c.len_utf16() as u32;
-        if wanted.next_if(|&&w| w as usize == i).is_some() {
-            match ranges.last_mut() {
-                Some((start, l)) if *start + *l == offset => *l += len,
-                _ => ranges.push((offset, len)),
-            }
-        }
-        offset += len;
-    }
-    ranges
-}
-
-fn as_url(query: &str) -> Option<String> {
-    if query.contains(char::is_whitespace) {
-        return None;
-    }
-    let lower = query.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        Some(query.into())
-    } else if lower.starts_with("www.") && query.len() > 4 {
-        Some(format!("https://{query}"))
-    } else {
-        None
-    }
-}
-
-fn host(url: &str) -> Option<&str> {
-    let rest = url.split("://").nth(1)?;
-    rest.split(['/', '?']).next()
-}
-
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leanshell_core::search::utf16_ranges;
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 
     #[test]
     fn file_names_allow_one_mid_word_match_per_word() {

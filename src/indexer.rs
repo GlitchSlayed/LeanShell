@@ -14,16 +14,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, Interface, PWSTR, Result};
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct AppEntry {
-    pub name: String,
-    /// Lowercase program names, computed once by the indexer.
-    pub aliases: Vec<String>,
-    /// Windows shell parsing name in `shell:AppsFolder`: a path or an AppUserModelID.
-    pub id: String,
-    /// File path for desktop apps, if Windows can resolve it.
-    pub path: Option<String>,
-}
+pub use leanshell_core::AppEntry;
 
 /// Premultiplied BGRA pixels.
 pub struct IconPixels {

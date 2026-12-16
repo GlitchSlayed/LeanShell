@@ -20,7 +20,7 @@ impl History {
         self.inner.record(id, util::now_secs());
     }
 
-    pub fn boost(&self, id: &str, now: u64) -> u32 {
-        self.inner.boost(id, now)
+    pub fn as_core(&self) -> &CoreHistory {
+        &self.inner
     }
 }
