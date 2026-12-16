@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use leanshell_core::calendar::{Change, Cursor, Date};
 use leanshell_core::preview::{Catalogue, ROWS};
+use leanshell_render::{Rect, calendar};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,8 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
 use crate::editor::Editor;
-use crate::render::{Frame, Renderer, layout};
+use crate::render::{Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{Action, Kind, ResultItem};
+use crate::surface::{Input, Widget, calendar_key};
 use crate::theme::Palette;
 use crate::util::utf16_offset;
 
@@ -26,6 +29,67 @@ struct Preview {
     results: Vec<ResultItem>,
     selected: usize,
     dark: bool,
+    calendar: Option<SampleCalendar>,
+}
+
+/// Exercise the real grid without opening the surface library or starting
+/// its providers. Today and the clock are deliberately fixed sample data.
+struct SampleCalendar {
+    cursor: Cursor,
+    widget: Widget,
+    bounds: Rect,
+}
+
+impl SampleCalendar {
+    fn sample() -> Option<Self> {
+        let cursor = Cursor::default();
+        let view = cursor.view(Date::new(2028, 2, 29)?, 1, true);
+        Some(Self {
+            cursor,
+            widget: Widget::calendar("Sample calendar", view, "12:34".into()),
+            bounds: Rect::new(0.0, 0.0, layout::surface_width(), calendar::height(view)),
+        })
+    }
+
+    fn frame(&self) -> SurfaceFrame<'_> {
+        SurfaceFrame {
+            widgets: std::slice::from_ref(&self.widget),
+            rects: std::slice::from_ref(&self.bounds),
+            focus: 0,
+            stop: 0,
+            scroll: 0.0,
+            rows: ROWS,
+        }
+    }
+
+    fn navigate(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, dpi: u32) -> bool {
+        let Input::Calendar { view, .. } = self.widget.input else {
+            return false;
+        };
+        let change = match msg {
+            WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+                VK_RETURN if lp.0 & (1 << 30) == 0 => Some(Change::Toggle),
+                key => calendar_key(key),
+            },
+            WM_LBUTTONDOWN => {
+                let scale = 96.0 / dpi.max(1) as f32;
+                let (ox, oy) = layout::surface_origin(false);
+                let x = lp.0 as i16 as f32 * scale - ox;
+                let y = (lp.0 >> 16) as i16 as f32 * scale - oy;
+                calendar::hit(&self.bounds, view, x, y)
+            }
+            _ => None,
+        };
+        let Some(change) = change else { return false };
+        self.cursor.apply(view, change);
+        let next = self.cursor.view(view.today, view.first_weekday, true);
+        if next == view {
+            return false;
+        }
+        self.bounds.h = calendar::height(next);
+        self.widget = Widget::calendar("Sample calendar", next, "12:34".into());
+        true
+    }
 }
 
 impl Preview {
@@ -37,6 +101,7 @@ impl Preview {
             results: Vec::with_capacity(ROWS),
             selected: 0,
             dark: true,
+            calendar: None,
         };
         view.refresh();
         Ok(view)
@@ -55,21 +120,34 @@ impl Preview {
     }
 
     fn paint(&mut self, hwnd: HWND) -> Result<()> {
-        let text = self.editor.text();
+        let showing_calendar = self.calendar.is_some();
+        let text = if showing_calendar { "" } else { self.editor.text() };
         let frame = Frame {
             palette: &Palette::new(self.dark, false),
             text,
-            caret: utf16_offset(text, self.editor.caret()),
-            anchor: utf16_offset(text, self.editor.anchor()),
-            caret_visible: true,
-            placeholder: "Try vsc, café or 2+2",
-            chip: Some("Preview"),
-            results: &self.results,
+            caret: if showing_calendar {
+                0
+            } else {
+                utf16_offset(text, self.editor.caret())
+            },
+            anchor: if showing_calendar {
+                0
+            } else {
+                utf16_offset(text, self.editor.anchor())
+            },
+            caret_visible: !showing_calendar,
+            placeholder: if showing_calendar {
+                "Sample date · F2 returns to search"
+            } else {
+                "Try vsc, café or 2+2"
+            },
+            chip: Some(if showing_calendar { "Calendar" } else { "Preview" }),
+            results: if showing_calendar { &[] } else { &self.results },
             selected: self.selected,
             scroll: 0,
             rows: self.results.len(),
             icons: &HashMap::new(),
-            surface: None,
+            surface: self.calendar.as_ref().map(SampleCalendar::frame),
             bottom: false,
             opacity: 1.0,
             dock_opacity: 0.0,
@@ -81,6 +159,25 @@ impl Preview {
     }
 
     fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, dpi: u32) -> bool {
+        if msg == WM_KEYDOWN && lp.0 & (1 << 30) == 0 {
+            match VIRTUAL_KEY(wp.0 as u16) {
+                VK_F2 => {
+                    self.editor.cancel_pending_utf16();
+                    if self.calendar.take().is_none() {
+                        self.calendar = SampleCalendar::sample();
+                    }
+                    return true;
+                }
+                VK_TAB => {
+                    self.dark = !self.dark;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(calendar) = &mut self.calendar {
+            return calendar.navigate(msg, wp, lp, dpi);
+        }
         match msg {
             WM_CHAR => {
                 if !self.editor.push_utf16_bounded(wp.0 as u16, 256) {
@@ -107,7 +204,7 @@ impl Preview {
                     VK_END => self.editor.end(shift),
                     VK_BACK if self.editor.backspace(ctrl) => self.refresh(),
                     VK_DELETE if self.editor.delete(ctrl) => self.refresh(),
-                    VK_RETURN | VK_TAB if lp.0 & (1 << 30) == 0 => self.dark = !self.dark,
+                    VK_RETURN if lp.0 & (1 << 30) == 0 => self.dark = !self.dark,
                     _ => return false,
                 }
             }
@@ -252,7 +349,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
-            w!("LeanShell Preview · Samples only · Enter changes theme · Esc closes"),
+            w!("LeanShell Preview · F2 calendar · Tab theme · Esc closes"),
             style(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -279,5 +376,38 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_is_inert_and_keeps_its_own_fixed_today() {
+        let mut sample = SampleCalendar::sample().expect("sample leap day");
+        let view = |sample: &SampleCalendar| {
+            let frame = sample.frame();
+            assert_eq!(frame.widgets.len(), 1);
+            assert_eq!(frame.widgets[0].activate(0), None);
+            assert!(frame.rects[0].h <= layout::ROW_H * frame.rows as f32);
+            let Input::Calendar { view, time } = &frame.widgets[0].input else {
+                panic!("only the calendar is available")
+            };
+            assert_eq!(time, "12:34");
+            *view
+        };
+        let initial = view(&sample);
+        assert_eq!(Some(initial.today), Date::new(2028, 2, 29));
+        assert!(sample.navigate(WM_KEYDOWN, WPARAM(VK_RIGHT.0.into()), LPARAM(0), 96));
+        assert_eq!(Some(view(&sample).selected), Date::new(2028, 3, 1));
+        assert!(sample.navigate(WM_KEYDOWN, WPARAM(VK_HOME.0.into()), LPARAM(0), 96));
+        assert_eq!(view(&sample), initial);
+        assert!(sample.navigate(WM_KEYDOWN, WPARAM(VK_RETURN.0.into()), LPARAM(0), 96));
+        assert!(!view(&sample).expanded);
+        assert!(!sample.navigate(WM_KEYDOWN, WPARAM(VK_RETURN.0.into()), LPARAM(1 << 30), 96));
+        assert!(!sample.navigate(WM_CHAR, WPARAM(65), LPARAM(0), 96));
+        assert!(!sample.navigate(WM_LBUTTONDOWN, WPARAM(0), LPARAM(0), 192));
+        assert!(!view(&sample).expanded);
     }
 }

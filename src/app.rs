@@ -2674,21 +2674,10 @@ impl Launcher {
             && !shift
             && self.editor.text().is_empty()
             && let Some(Input::Calendar { view, .. }) = open.widgets.get(focus).map(|w| &w.input)
+            && let Some(change) = surface::calendar_key(vk)
         {
-            let change = match vk {
-                VK_LEFT => Some(CalendarChange::Days(-1)),
-                VK_RIGHT => Some(CalendarChange::Days(1)),
-                VK_UP => Some(CalendarChange::Days(-7)),
-                VK_DOWN => Some(CalendarChange::Days(7)),
-                VK_PRIOR => Some(CalendarChange::PreviousMonth),
-                VK_NEXT => Some(CalendarChange::NextMonth),
-                VK_HOME => Some(CalendarChange::Today),
-                _ => None,
-            };
-            if let Some(change) = change {
-                self.change_calendar(*view, change, true);
-                return true;
-            }
+            self.change_calendar(*view, change, true);
+            return true;
         }
         match vk {
             VK_ESCAPE => {

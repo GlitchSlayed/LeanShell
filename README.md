@@ -20,6 +20,8 @@ cargo run --locked --release -p leanshell --bin leanshell -- --preview
 
 The **LeanShell Preview** window uses the launcher renderer with six sample apps. Try `vsc`, `wt`, `café` or `2+2`. Use **Ctrl+A** to replace a sample query and **Shift+arrow** to select text. Use Up/Down or click a row, press **Enter** or **Tab** to change theme, and **Esc** to close.
 
+Press **F2** to try the calendar without opening a live session. This sample always starts on **February 29, 2028 at 12:34**. Click dates or use the arrow keys and **Page Up/Down**. **Enter** switches between week and month, **Home** returns to the sample date, and **Tab** changes the theme. **F2** takes you back to your search with the selection intact.
+
 Preview runs before normal startup. It doesn't register a shell, stop Explorer, change settings, install hooks or start a live index. Rows don't launch programs, execute commands or copy results. It tests the launcher, **not** the dock or shell takeover. See the [preview checklist](docs/vm-testing.md#non-installing-launcher-preview) for behavior to verify on Windows.
 
 ## Using the full shell

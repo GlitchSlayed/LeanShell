@@ -141,7 +141,35 @@ pub struct Widget {
     pub editor: Option<String>,
 }
 
+/// Travel within a calendar; activation and focus stay with its host.
+pub(crate) fn calendar_key(
+    key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+) -> Option<leanshell_core::calendar::Change> {
+    use leanshell_core::calendar::Change;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    match key {
+        VK_LEFT => Some(Change::Days(-1)),
+        VK_RIGHT => Some(Change::Days(1)),
+        VK_UP => Some(Change::Days(-7)),
+        VK_DOWN => Some(Change::Days(7)),
+        VK_PRIOR => Some(Change::PreviousMonth),
+        VK_NEXT => Some(Change::NextMonth),
+        VK_HOME => Some(Change::Today),
+        _ => None,
+    }
+}
+
 impl Widget {
+    /// Given a view and clock label, no device or account queries are needed.
+    pub(crate) fn calendar(label: &str, view: View, clock: String) -> Self {
+        Self::new(
+            label,
+            time::calendar_date(view.selected),
+            glyph::CLOCK,
+            Input::Calendar { view, time: clock },
+        )
+    }
+
     fn new(label: impl Into<String>, detail: impl Into<String>, glyph: &'static str, input: Input) -> Self {
         let wide = matches!(
             input,
@@ -434,12 +462,7 @@ fn widgets(part: &Part, state: &State, calendar: Cursor) -> Vec<Widget> {
                 return clock(None);
             };
             let view = calendar.view(today, time::first_weekday(), *expanded);
-            vec![Widget::new(
-                "Calendar · Local time",
-                time::calendar_date(view.selected),
-                glyph::CLOCK,
-                Input::Calendar { view, time: now.time() },
-            )]
+            vec![Widget::calendar("Calendar · Local time", view, now.time())]
         }
         Part::Battery => match state.battery {
             None => vec![checking("Battery", BATTERY)],
