@@ -15,6 +15,7 @@ pub mod night_light;
 pub mod open_windows;
 pub mod power;
 pub(crate) mod radio;
+pub(crate) mod runtime;
 pub mod settings;
 pub mod time;
 pub mod wifi;
@@ -25,7 +26,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
@@ -37,6 +37,7 @@ use crate::indexer::{self, IconPixels};
 use crate::search::{Action, Drill, Kind, ResultItem};
 use media::Control;
 use power::Power;
+use runtime::{Providers, Runtime};
 
 const WIFI_SETTINGS: &str = "ms-settings:network-wifi";
 const BLUETOOTH_SETTINGS: &str = "ms-settings:bluetooth";
@@ -202,9 +203,20 @@ impl Commands {
 }
 
 fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, notify: impl Fn()) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // WinRT also initializes COM. Keep both possible guards in this
+    // scope until the worker's state and any queued requests have dropped.
+    let runtime = Runtime::enter().ok();
+    let fallback;
+    let providers = if runtime.is_some() {
+        Providers::WinRt
+    } else {
+        fallback = leanshell_platform_win::ComApartment::mta().ok();
+        if fallback.is_some() {
+            Providers::ComOnly
+        } else {
+            Providers::Win32Only
+        }
+    };
     let send = |event| {
         if events.send(event).is_ok() {
             notify();
@@ -214,10 +226,16 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
     let mut ran = 0;
     let mut night_light_written = 0;
     let mut refresh = |ran: u64| {
-        let state = read_state();
+        let state = read_state(providers);
         let windows = state.windows.iter().map(|window| window.exe.as_str());
         let sessions = state.sessions.iter().map(|session| session.exe.as_str());
-        let icons = executable_icons.refresh(windows.chain(sessions), |path| exe_icon(path, icon_size).map(Arc::new));
+        let icons = executable_icons.refresh(windows.chain(sessions), |path| {
+            if providers.com() {
+                exe_icon(path, icon_size).map(Arc::new)
+            } else {
+                None
+            }
+        });
         send(Event::State(Box::new(state), icons, ran));
     };
     // Requests read ahead while checking for newer toggles; handled first.
@@ -233,11 +251,13 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
             handled += 1;
             match request {
                 Request::Refresh => stale = true,
-                Request::List(drill) => send(Event::List(drill, list_items(drill))),
+                Request::List(drill) => send(Event::List(drill, list_items(drill, providers))),
                 Request::Run(command) => {
                     let skipped = superseded(&command, &requests, &mut queued);
                     let result = if skipped {
                         Ok(())
+                    } else if !providers.accepts(&command) {
+                        Err("Windows device controls are unavailable. Try opening Settings instead.".into())
                     } else {
                         match &command {
                             Command::NightLight(on) => night_light::set(*on, &mut night_light_written),
@@ -265,12 +285,13 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                             | Command::RadioSelect(_) => Ok(()),
                         }
                     };
+                    let completed = result.is_ok() && !skipped;
                     if let Err(error) = result {
                         send(Event::Failed(error));
                     }
                     // Apps update their media state and close windows a moment later.
                     // Play and pause wait for the app themselves.
-                    if !skipped
+                    if completed
                         && matches!(
                             command,
                             Command::Media(media::Control::Next | media::Control::Previous) | Command::CloseWindow(_)
@@ -325,18 +346,22 @@ fn setting(command: &Command) -> Option<(std::mem::Discriminant<Command>, u32)> 
     Some((std::mem::discriminant(command), pid))
 }
 
-fn read_state() -> State {
+fn read_state(providers: Providers) -> State {
     State {
         night_light: night_light::read(),
         color_modes: appearance::read(),
-        wifi: Some(wifi::state()),
-        bluetooth: Some(bluetooth::state()),
-        audio: Some(audio::state()),
-        media: Some(media::state()),
+        wifi: Some(providers.winrt().then(wifi::state).flatten()),
+        bluetooth: Some(providers.winrt().then(bluetooth::state).flatten()),
+        audio: Some(providers.com().then(audio::state).flatten()),
+        media: Some(providers.winrt().then(media::state).flatten()),
         battery: Some(battery::state()),
         windows: open_windows::list(),
-        sessions: audio::sessions(),
-        outputs: audio::outputs().unwrap_or_default(),
+        sessions: if providers.com() { audio::sessions() } else { Vec::new() },
+        outputs: if providers.com() {
+            audio::outputs().unwrap_or_default()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -882,7 +907,15 @@ pub fn loading(drill: Drill) -> ResultItem {
 }
 
 /// Builds a list that Tab opened. Runs on the worker thread.
-fn list_items(drill: Drill) -> Vec<ResultItem> {
+fn list_items(drill: Drill, providers: Providers) -> Vec<ResultItem> {
+    if !providers.supports(drill) {
+        let page = match drill {
+            Drill::WifiNetworks => WIFI_SETTINGS,
+            Drill::BluetoothDevices => BLUETOOTH_SETTINGS,
+            Drill::AudioOutputs => SOUND_SETTINGS,
+        };
+        return vec![open(&format!("{} unavailable · Open Settings", drill.title()), page).glyph(drill.glyph())];
+    }
     match drill {
         Drill::WifiNetworks => network_items(Some(&wifi::state()), Some(&wifi::networks())),
         Drill::BluetoothDevices => device_items(bluetooth::state()),

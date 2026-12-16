@@ -14,7 +14,6 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     UI::WindowsAndMessaging::PostMessageW,
 };
 
@@ -184,14 +183,13 @@ impl Panel {
             if !active.load(Ordering::Acquire) {
                 return;
             }
-            let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
             let mut reading = Reading {
                 on: false,
                 networks: None,
                 devices: Vec::new(),
                 result: Err("Windows could not read the radio.".into()),
             };
-            if initialized {
+            if let Ok(_runtime) = crate::commands::runtime::Runtime::enter() {
                 let scan = matches!(&job, Job::Scan | Job::Power(true, _)) || !was_on;
                 reading.result = match job {
                     Job::Scan | Job::Read => Ok(()),
@@ -244,7 +242,6 @@ impl Panel {
                         }
                     }
                 }
-                unsafe { RoUninitialize() };
             }
             if active.load(Ordering::Acquire) && tx.send(reading).is_ok() {
                 unsafe {
