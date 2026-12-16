@@ -12,6 +12,7 @@ pub mod glyphs;
 pub mod history;
 pub mod hook;
 pub mod hosts;
+pub mod icons;
 pub mod model;
 pub mod preview;
 pub mod reaper;

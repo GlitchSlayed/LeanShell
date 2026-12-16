@@ -19,7 +19,7 @@ pub mod settings;
 pub mod time;
 pub mod wifi;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
+
+use leanshell_core::icons::{ExecutableIcons, IconDelta};
 
 use crate::indexer::{self, IconPixels};
 use crate::search::{Action, Drill, Kind, ResultItem};
@@ -150,9 +152,9 @@ pub struct State {
 }
 
 pub enum Event {
-    /// New state, icons for new programs, and how many commands the worker
+    /// New state, loaded and retired icons, and how many commands the worker
     /// had run when it read the state.
-    State(Box<State>, Vec<(String, Arc<IconPixels>)>, u64),
+    State(Box<State>, IconDelta<Arc<IconPixels>>, u64),
     /// The items of a list that Tab opened.
     List(Drill, Vec<ResultItem>),
     Failed(String),
@@ -209,19 +211,14 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
             notify();
         }
     };
-    let mut icons_sent = HashSet::new();
+    let mut executable_icons = ExecutableIcons::default();
     let mut ran = 0;
     let mut night_light_written = 0;
     let mut refresh = |ran: u64| {
         let state = read_state();
-        let windows = state.windows.iter().map(|w| (w.icon_key(), &w.exe));
-        let sessions = state.sessions.iter().map(|s| (s.icon_key(), &s.exe));
-        let icons = windows
-            .chain(sessions)
-            .filter_map(|(key, exe)| Some((key?, exe.clone())))
-            .filter(|(key, _)| icons_sent.insert(key.clone()))
-            .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
-            .collect();
+        let windows = state.windows.iter().map(|window| window.exe.as_str());
+        let sessions = state.sessions.iter().map(|session| session.exe.as_str());
+        let icons = executable_icons.refresh(windows.chain(sessions), |path| exe_icon(path, icon_size).map(Arc::new));
         send(Event::State(Box::new(state), icons, ran));
     };
     // Requests read ahead while checking for newer toggles; handled first.

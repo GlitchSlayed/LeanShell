@@ -2035,9 +2035,13 @@ impl Launcher {
                             }
                         }
                     }
-                    changed |= !icons.is_empty() || self.command_state != *state;
+                    changed |= !icons.loaded.is_empty() || !icons.retired.is_empty() || self.command_state != *state;
                     self.command_state = *state;
-                    self.icons.extend(icons);
+                    for key in icons.retired {
+                        self.icons.remove(&key);
+                        self.renderer.remove_icon(&key);
+                    }
+                    self.icons.extend(icons.loaded);
                 }
                 commands::Event::List(drill, items) => {
                     if self.scope.as_ref().is_some_and(|s| s.drill == Some(drill)) {

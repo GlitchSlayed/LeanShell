@@ -26,6 +26,12 @@ Run `cargo test --locked -p leanshell-render` without a Windows desktop. The lau
 - The [option clipping test](../render/src/surface.rs) moves focus through 100 synthetic audio outputs and back, in a 664 × 156 DIP viewport. The visible iterator yields 2,364 option rectangles across 200 steps instead of submitting all 20,000. The cursor must remain visible and clicks must resolve to the original option index.
 - [UTF-16 label tests](../render/src/text.rs) check output, uppercase expansions and buffer reuse. These are isolated software checks, not measurements of DirectWrite, GPU time or input latency. In a disposable Windows session, also try wheel scrolling, a changed output order and a click in the gap between buttons.
 
+### Executable icon caching
+
+The [command icon cache](../core/src/icons.rs) shares one key between a program's windows and audio sessions. A failed lookup is retried on the next requested snapshot, not on every row or an idle timer. Once neither source lists the program, discard both its pixels and the corresponding Direct2D bitmap. Reopening it permits a fresh icon.
+
+In a counting-allocator check, 100 warm snapshots of 48 windows and 16 audio sessions with 32 distinct ASCII executable paths took [32,000 allocations or reallocations before](https://github.com/GlitchSlayed/LeanShell/commit/4333ac1adfeba68053221e2f4aab9a5d20b880b7) and zero in the new key-tracking loop. Neither version invoked the fake icon loader after warmup. This is **not** a measurement of Windows icon extraction, total launcher allocations or non-ASCII paths. With one persistent program and 1,024 programs cycled one at a time, the model retained two live keys instead of 1,025. Run `cargo test --locked -p leanshell-core icons::tests` for retirement, duplicate, Unicode and retry cases.
+
 ### Background COM lifetimes
 
 The app indexer, jump lists, dock artwork and file search use a [thread-bound guard](../platform-win/src/apartment.rs). [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex) succeeds even when it reports an existing compatible apartment. Balance both success cases with one [CoUninitialize](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-couninitialize) each, after the worker's interfaces drop. An incompatible apartment must not be torn down. OLE and WinRT have separate lifecycles.

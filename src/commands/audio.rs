@@ -47,7 +47,7 @@ pub struct Session {
 
 impl Session {
     pub fn icon_key(&self) -> Option<String> {
-        (!self.exe.is_empty()).then(|| format!("exe:{}", self.exe.to_lowercase()))
+        leanshell_core::icons::executable_key(&self.exe)
     }
 }
 

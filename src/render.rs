@@ -180,6 +180,12 @@ impl Renderer {
         }
     }
 
+    pub fn remove_icon(&mut self, key: &str) {
+        if let Some(target) = &mut self.target {
+            target.bitmaps.remove(key);
+        }
+    }
+
     pub fn clear_icons(&mut self) {
         if let Some(target) = &mut self.target {
             target.bitmaps.clear();
