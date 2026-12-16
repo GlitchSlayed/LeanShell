@@ -16,9 +16,9 @@ use leanshell_core::wm::{
     update_tile_order,
 };
 use leanshell_platform_win::{
-    MoveSizeHook, ShellChord, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
-    get_visible_window_rect, is_manageable_window, list_tileable_windows_on_monitor, monitor_work_rect_for_window,
-    parse_colorref, reset_all_window_borders, set_window_border_color, set_window_rect_exact,
+    MoveSizeHook, ShellChord, TileSnapshot, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
+    get_visible_window_rect, is_manageable_window, monitor_work_rect_for_window, parse_colorref,
+    reset_all_window_borders, set_window_border_color, set_window_rect_exact,
 };
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -1163,6 +1163,8 @@ pub struct WindowManager {
     drag: Option<DragSession>,
     retiling: bool,
     retile_queue: RetileQueue,
+    tile_snapshot: TileSnapshot,
+    tile_live: Vec<isize>,
 }
 
 impl WindowManager {
@@ -1196,6 +1198,8 @@ impl WindowManager {
             drag: None,
             retiling: false,
             retile_queue: RetileQueue::default(),
+            tile_snapshot: TileSnapshot::default(),
+            tile_live: Vec::new(),
         };
         mgr.sync_hooks();
         if mgr.enabled && mgr.default_tiling {
@@ -1450,47 +1454,50 @@ impl WindowManager {
     }
 
     pub fn retile_all_enabled(&mut self) {
-        if !self.enabled || self.retiling {
-            return;
-        }
-        let mons: Vec<isize> = self
-            .monitors
-            .iter()
-            .filter_map(|(&m, st)| st.enabled.then_some(m))
-            .collect();
-        for hmon in mons {
-            self.retile_monitor(hmon);
-        }
+        self.retile(None, None);
     }
 
     fn retile_monitor(&mut self, hmon: isize) {
-        self.retile_with_drop(hmon, None);
+        self.retile(Some(hmon), None);
     }
 
-    fn retile_with_drop(&mut self, hmon: isize, drop_target: Option<(isize, isize)>) {
-        if !self.enabled || self.retiling {
+    fn retile(&mut self, only: Option<isize>, drop_target: Option<(isize, isize)>) {
+        let requested = |id, state: &MonitorTileState| state.enabled && only.is_none_or(|monitor| monitor == id);
+        if !self.enabled || self.retiling || !self.monitors.iter().any(|(&id, state)| requested(id, state)) {
             return;
         }
-        let Some(state) = self.monitors.get_mut(&hmon) else {
+        self.retiling = true;
+        // Take one complete snapshot before moving anything. A failed scan
+        // leaves both application positions and the saved tile order intact.
+        if self.tile_snapshot.refresh().is_ok() {
+            for (&id, state) in &mut self.monitors {
+                if !requested(id, state) {
+                    continue;
+                }
+                self.tile_live.clear();
+                self.tile_live.extend(self.tile_snapshot.on_monitor(id));
+                update_tile_order(&mut state.order, &self.tile_live, drop_target);
+                Self::place_tiles(id, state, self.gap_dip);
+            }
+        }
+        self.tile_live.clear();
+        self.tile_snapshot.clear();
+        self.retiling = false;
+    }
+
+    fn place_tiles(hmon: isize, state: &MonitorTileState, gap_dip: u32) {
+        let Some(&first) = state.order.first() else {
             return;
         };
-        if !state.enabled {
+        let (actual, _, work, dpi) = monitor_work_rect_for_window(HWND(first as _));
+        if actual != hmon {
+            // Display topology or the sample window changed during enumeration.
             return;
         }
-        let live = list_tileable_windows_on_monitor(hmon);
-        update_tile_order(&mut state.order, &live, drop_target);
-        if state.order.is_empty() {
-            return;
-        }
-
-        let sample_hwnd = HWND(state.order[0] as _);
-        let (_, _, work, dpi) = monitor_work_rect_for_window(sample_hwnd);
-        let gap_px = ((self.gap_dip as f32) * (dpi as f32 / 96.0)).round() as i32;
-        let slots = tile_rects(&state.order, work, gap_px, state.master_ratio);
-        self.retiling = true;
-        for (raw, rect) in slots {
+        let gap_px = ((gap_dip as f32) * (dpi as f32 / 96.0)).round() as i32;
+        for (raw, rect) in tile_rects(&state.order, work, gap_px, state.master_ratio) {
             let hwnd = HWND(raw as _);
-            let needs_move = get_visible_window_rect(hwnd).is_none_or(|cur| {
+            let needs_move = get_visible_window_rect(hwnd).is_some_and(|cur| {
                 cur.left.abs_diff(rect.left) > 2
                     || cur.top.abs_diff(rect.top) > 2
                     || cur.width().abs_diff(rect.width()) > 2
@@ -1500,7 +1507,6 @@ impl WindowManager {
                 set_window_rect_exact(hwnd, rect);
             }
         }
-        self.retiling = false;
     }
 
     pub fn on_foreground_changed(&mut self, hwnd: HWND) {
@@ -1650,7 +1656,7 @@ impl WindowManager {
             {
                 state.master_ratio = infer_master_ratio(work, gap_px, r.right);
             }
-            self.retile_with_drop(hmon, drag.preview_swap_target.map(|target| (drag.hwnd, target)));
+            self.retile(Some(hmon), drag.preview_swap_target.map(|target| (drag.hwnd, target)));
         } else if let Some(zone) = drag.preview_snap {
             apply_snap_zone(hwnd, zone, self.gap_dip);
             self.snapped.insert(drag.hwnd, zone);

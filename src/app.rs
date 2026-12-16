@@ -3477,6 +3477,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             with_launcher(|l| {
                 l.on_taskbar_message(msg);
+                // filter_broadcast only forwards the work-area setting here.
+                l.wm.request_retile();
             });
         }
         WM_DISPLAYCHANGE | taskbar::WM_TASKBAR_SHOW | taskbar::WM_RECOVERY_DONE => {
@@ -3492,11 +3494,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             with_launcher(|l| {
                 l.on_taskbar_message(msg);
-                if msg == WM_DISPLAYCHANGE
-                    && !l.visible
-                    && let Some(dock) = &mut l.dock
-                {
-                    dock.refresh();
+                if msg == WM_DISPLAYCHANGE {
+                    if !l.visible
+                        && let Some(dock) = &mut l.dock
+                    {
+                        dock.refresh();
+                    }
+                    l.wm.request_retile();
                 }
             });
         }

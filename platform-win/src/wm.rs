@@ -264,34 +264,59 @@ pub fn is_manageable_window(hwnd: HWND) -> bool {
     }
 }
 
-/// Lists all visible, resizable, non-minimized user windows currently on `hmonitor`,
-/// ordered by z-order (front to back).
-pub fn list_tileable_windows_on_monitor(hmonitor: isize) -> Vec<isize> {
-    struct Collect {
-        hmonitor: isize,
-        hwnds: Vec<isize>,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam points to a valid mutable Collect struct during EnumWindows.
-        let state = unsafe { &mut *(lparam.0 as *mut Collect) };
-        if is_manageable_window(hwnd) {
-            // SAFETY: Querying monitor for valid manageable HWND.
-            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            if mon.0 as isize == state.hmonitor {
-                state.hwnds.push(hwnd.0 as isize);
+/// One complete, z-ordered enumeration shared by all enabled monitors.
+/// Storage is reused across refreshes, but the handles are never owned.
+#[derive(Default)]
+pub struct TileSnapshot {
+    windows: Vec<(isize, isize)>,
+}
+
+impl TileSnapshot {
+    pub fn refresh(&mut self) -> Result<()> {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if is_manageable_window(hwnd) {
+                // SAFETY: Query only the monitor of the enumerated window.
+                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                if !mon.0.is_null() {
+                    // SAFETY: EnumWindows synchronously receives the exclusive
+                    // snapshot pointer below. It is not stored by the callback.
+                    let snapshot = unsafe { &mut *(lparam.0 as *mut TileSnapshot) };
+                    snapshot.windows.push((mon.0 as isize, hwnd.0 as isize));
+                }
             }
+            true.into()
         }
-        true.into()
+
+        self.clear();
+        // SAFETY: This call completes before the mutable borrow ends; the
+        // callback cannot use this address after EnumWindows returns.
+        let result = unsafe { EnumWindows(Some(enum_proc), LPARAM(std::ptr::from_mut(self) as isize)) };
+        if result.is_err() {
+            // Never treat a partially enumerated desktop as the live order.
+            self.clear();
+        }
+        result
     }
-    let mut state = Collect {
-        hmonitor,
-        hwnds: Vec::new(),
-    };
-    // SAFETY: Synchronously enumerating top-level windows with valid stack Collect pointer.
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut state as isize));
+
+    /// Yield the original z-order without a temporary per-monitor allocation.
+    pub fn on_monitor(&self, monitor: isize) -> impl Iterator<Item = isize> {
+        self.windows
+            .iter()
+            .filter_map(move |&(m, hwnd)| (m == monitor).then_some(hwnd))
     }
-    state.hwnds
+
+    pub fn clear(&mut self) {
+        self.windows.clear();
+    }
+}
+
+/// Convenience snapshot for one-off diagnostics.
+pub fn list_tileable_windows_on_monitor(hmonitor: isize) -> Vec<isize> {
+    let mut snapshot = TileSnapshot::default();
+    if snapshot.refresh().is_err() {
+        return Vec::new();
+    }
+    snapshot.on_monitor(hmonitor).collect()
 }
 
 static MOVESIZE_TARGET: AtomicIsize = AtomicIsize::new(0);
@@ -366,5 +391,25 @@ impl Drop for MoveSizeHook {
         }
         MOVESIZE_TARGET.store(0, Ordering::Release);
         MOVESIZE_MSG.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::TileSnapshot;
+
+    #[test]
+    fn monitor_projection_keeps_z_order_and_drops_old_members() {
+        let mut snapshot = TileSnapshot {
+            windows: vec![(1, 50), (2, 80), (1, 90), (3, 60), (2, 70)],
+        };
+        assert!(snapshot.on_monitor(1).eq([50, 90]));
+        assert!(snapshot.on_monitor(2).eq([80, 70]));
+        assert!(snapshot.on_monitor(3).eq([60]));
+        assert_eq!(snapshot.on_monitor(4).count(), 0);
+        let capacity = snapshot.windows.capacity();
+        snapshot.clear();
+        assert_eq!(snapshot.on_monitor(1).count(), 0);
+        assert_eq!(snapshot.windows.capacity(), capacity);
     }
 }

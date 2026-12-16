@@ -28,7 +28,7 @@ pub use shell::{
 pub use shell_menu::show_shell_context_menu;
 pub use window_hook::WindowHook;
 pub use wm::{
-    MoveSizeHook, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect, get_visible_window_rect,
-    is_manageable_window, list_tileable_windows_on_monitor, monitor_work_rect_for_window, parse_colorref,
-    reset_all_window_borders, set_window_border_color, set_window_rect_exact,
+    MoveSizeHook, TileSnapshot, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
+    get_visible_window_rect, is_manageable_window, list_tileable_windows_on_monitor, monitor_work_rect_for_window,
+    parse_colorref, reset_all_window_borders, set_window_border_color, set_window_rect_exact,
 };

@@ -291,6 +291,9 @@ impl RetileQueue {
 /// honor a drag only if the source and the original preview target survived.
 /// Inputs are window identifiers, never numeric slot positions.
 pub fn update_tile_order(order: &mut Vec<isize>, live: &[isize], drop_target: Option<(isize, isize)>) {
+    if drop_target.is_none() && order.as_slice() == live {
+        return;
+    }
     // A target missing from the prior order was never part of this preview.
     let drop_target = drop_target.filter(|(_, to)| order.contains(to));
     let incoming = drop_target.is_some_and(|(from, _)| !order.contains(&from));
