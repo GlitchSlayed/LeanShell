@@ -299,6 +299,12 @@ fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
     item
 }
 
+/// A new file query invalidates older rows immediately, even if it takes
+/// another index pass before a replacement arrives.
+pub fn pending_files() -> ResultItem {
+    ResultItem::new(Kind::File, "Searching files…", "", Action::None).verb("Wait")
+}
+
 pub fn file_result(hit: FileHit) -> ResultItem {
     let kind = if hit.is_folder { Kind::Folder } else { Kind::File };
     let mut item = ResultItem::new(kind, hit.name, hit.path.clone(), Action::Open(hit.path));
@@ -312,6 +318,14 @@ mod tests {
     use super::*;
     use leanshell_core::search::utf16_ranges;
     use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+
+    #[test]
+    fn pending_file_rows_have_no_open_reveal_or_copy_action() {
+        let item = pending_files();
+        assert_eq!(item.action, Action::None);
+        assert!(item.path().is_none());
+        assert!(item.actions().is_empty());
+    }
 
     #[test]
     fn file_names_allow_one_mid_word_match_per_word() {

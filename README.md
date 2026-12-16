@@ -93,13 +93,13 @@ Type to search, then press <kbd>Enter</kbd>.
 | Type | To |
 | --- | --- |
 | `code` | Find apps, then files (`vsc` matches Visual Studio Code) |
-| `?invoice` | Search indexed files only |
+| `?invoice` | Search only files and folders. While results refresh, stale paths are not actionable. |
 | `^vis` · `term$` · `'note` · `!edge` | Match prefix · suffix · exact phrase · exclude term |
 | `sqrt(2) * 10` | Built-in calculator (<kbd>Enter</kbd> copies result) |
 | `> ipconfig` | Execute in Command Prompt |
 | `wifi off` · `bt` · `vol 40` · `mute` | Toggle settings (<kbd>Tab</kbd> lists available networks/devices) |
 | `play` · `pause` · `next` | Control active media playback |
-| `w code` | Switch to an active window by title |
+| `w code` | Search only active windows by title, without querying files |
 | `lock` · `sleep` · `restart` · `shut down` | System power actions |
 | `tile` · `snap left` · `task view` | Toggle window tiling, snap active window, or open Task View |
 | `time tokyo` · `date` | Copy current time or date |

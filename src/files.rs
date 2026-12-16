@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use leanshell_core::file_search::FileRequest;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
@@ -61,20 +62,14 @@ pub struct FileHit {
 /// had to load. Icon loading takes longer than the query. An index query can
 /// send its results twice: the hits of its first pass, then all hits.
 pub struct FileResults {
-    pub query: String,
+    pub request: Arc<FileRequest>,
     /// `None` in the message that carries only icons.
     pub hits: Option<Vec<FileHit>>,
     /// Icons the UI has not received before, by icon key.
     pub icons: Vec<(String, Arc<IconPixels>)>,
 }
 
-struct Request {
-    query: String,
-    limit: usize,
-    exclude: Arc<[String]>,
-    /// Ask Everything first, if it runs.
-    everything: bool,
-}
+type Request = Arc<FileRequest>;
 
 /// What the worker waits for: the next query, or Everything's reply.
 enum Message {
@@ -129,15 +124,9 @@ impl FileSearch {
         self.forget.store(true, Ordering::Release);
     }
 
-    /// Searches file names for `query`. `exclude` lists folder names to skip.
-    /// With `everything`, asks Everything if it runs, and the index otherwise.
-    pub fn search(&self, query: &str, limit: usize, exclude: Arc<[String]>, everything: bool) {
-        let _ = self.messages.send(Message::Search(Request {
-            query: query.to_string(),
-            limit,
-            exclude,
-            everything,
-        }));
+    /// False if the worker could not start or has already stopped.
+    pub fn search(&self, request: Request) -> bool {
+        self.messages.send(Message::Search(request)).is_ok()
     }
 }
 
@@ -167,7 +156,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
         let request = newest.unwrap_or(request);
         let words = words(&request.query);
         if words.is_empty() {
-            if !output.send(&request.query, Vec::new()) {
+            if !output.send(&request, Vec::new()) {
                 return;
             }
             next = next_request(&messages);
@@ -194,7 +183,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                         }
                         Err(Stop) => return,
                     }
-                    if !output.send(&request.query, hits) {
+                    if !output.send(&request, hits) {
                         return;
                     }
                     next = next_request(&messages);
@@ -257,18 +246,26 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                 }
                 Err(Stop) => return,
             }
-            if !output.send(&request.query, hits) {
+            if !output.send(&request, hits) {
                 return;
             }
             shown = Some(paths);
         }
 
         // If index is down and produced no hits, fall back to direct user folders scan
-        if shown.as_ref().is_none_or(|s| s.is_empty()) && index.is_none() {
+        if next.is_none() && shown.as_ref().is_none_or(|s| s.is_empty()) && index.is_none() {
             let fallback_rows = fallback_scan(&request.query, &profile);
             if !fallback_rows.is_empty() {
+                match newer(&messages) {
+                    Ok(None) => {}
+                    Ok(newest) => {
+                        next = newest;
+                        continue;
+                    }
+                    Err(Stop) => return,
+                }
                 let hits = rank(&[fallback_rows], &request, &profile, &mut matcher);
-                if !output.send(&request.query, hits) {
+                if !output.send(&request, hits) {
                     return;
                 }
             }
@@ -379,7 +376,7 @@ struct Output<F: Fn()> {
 impl<F: Fn()> Output<F> {
     /// Sends `hits`, then the icons the UI doesn't have yet. False once the UI
     /// is gone.
-    fn send(&mut self, query: &str, hits: Vec<FileHit>) -> bool {
+    fn send(&mut self, request: &Request, hits: Vec<FileHit>) -> bool {
         if self.forget.swap(false, Ordering::AcqRel) {
             self.icons_sent.retain(|key| !is_per_file_icon(key));
         }
@@ -389,7 +386,7 @@ impl<F: Fn()> Output<F> {
             .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
             .collect();
         let sent = self.results.send(FileResults {
-            query: query.to_string(),
+            request: Arc::clone(request),
             hits: Some(hits),
             icons: Vec::new(),
         });
@@ -410,7 +407,7 @@ impl<F: Fn()> Output<F> {
         }
         if !icons.is_empty() {
             let sent = self.results.send(FileResults {
-                query: query.to_string(),
+                request: Arc::clone(request),
                 hits: None,
                 icons,
             });
@@ -902,12 +899,12 @@ mod tests {
             path: format!(r"C:\Users\me\Downloads\{name}"),
             is_folder: false,
         };
-        let request = Request {
+        let request = Arc::new(FileRequest {
             query: "setup".into(),
             limit: 5,
             exclude: Arc::from(Vec::new()),
             everything: false,
-        };
+        });
         // Both are the newest row of their query; the word start wins.
         let passes = vec![vec![row("setup.exe")], vec![row("rsetup.exe")]];
         let hits = rank(&passes, &request, r"c:\users\me", &mut NameMatcher::new());
@@ -948,12 +945,12 @@ mod tests {
                 is_folder: false,
             },
         ];
-        let request = Request {
+        let request = Arc::new(FileRequest {
             query: "resume".into(),
             limit: 5,
             exclude: Arc::from(Vec::new()),
             everything: false,
-        };
+        });
         let hits = rank(&[rows], &request, r"c:\users\me", &mut NameMatcher::new());
         assert_eq!(hits[0].path, r"C:\Users\me\Downloads\Resume.pdf");
         assert_eq!(hits[0].highlights, vec![(0, 6)]);

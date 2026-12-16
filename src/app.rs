@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use leanshell_core::file_search::ActiveSearch;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -289,7 +290,7 @@ pub fn run() -> Result<()> {
             results: Vec::new(),
             base_results: Vec::new(),
             file_results: Vec::new(),
-            file_query: None,
+            file_query: ActiveSearch::default(),
             selected: 0,
             scroll: 0,
             caret_visible: true,
@@ -468,7 +469,7 @@ struct Launcher {
     /// File search results, which arrive later from the file search worker.
     file_results: Vec<ResultItem>,
     /// The file query sent to the worker, if the current query searches files.
-    file_query: Option<String>,
+    file_query: ActiveSearch,
     selected: usize,
     scroll: usize,
     caret_visible: bool,
@@ -1206,7 +1207,7 @@ impl Launcher {
         self.renderer.clear_icons();
         self.file_search.forget_file_icons();
         // Search again on the next open, so the shown files get their icons back.
-        self.file_query = None;
+        self.file_query.clear();
     }
 
     fn hide(&mut self) {
@@ -1564,6 +1565,8 @@ impl Launcher {
         let _span = util::perf::Span::new("search");
         let rows_before = self.window_rows();
         if self.surface.is_some() {
+            self.file_query.clear();
+            self.file_results.clear();
             self.update_surface();
             if self.window_rows() != rows_before {
                 self.apply_size();
@@ -1581,7 +1584,7 @@ impl Launcher {
                 .into_iter()
                 .filter(|item| filter.is_empty() || item.title.to_lowercase().contains(&filter))
                 .collect();
-            self.file_query = None;
+            self.file_query.clear();
             self.file_results.clear();
             self.merge_results();
             self.selected = 0;
@@ -1613,7 +1616,8 @@ impl Launcher {
             self.editor.text(),
             self.previous_target.as_ref(),
         ));
-        if !commands::is_window_query(self.editor.text()) {
+        let window_query = commands::is_window_query(self.editor.text());
+        if !window_query {
             self.base_results.extend(self.surfaces.search(self.editor.text()));
             self.base_results.extend(
                 self.searcher
@@ -1631,7 +1635,7 @@ impl Launcher {
             }
         }
 
-        let scope = if self.config.file_search {
+        let scope = if self.config.file_search && !window_query {
             FileScope::of(self.editor.text(), &self.base_results)
         } else {
             FileScope::None
@@ -1641,20 +1645,25 @@ impl Launcher {
             FileScope::Mixed(query) => (Some(query), MIXED_FILE_RESULTS),
             FileScope::Only(query) => (Some(query), ONLY_FILE_RESULTS),
         };
-        match file_query {
-            None => {
-                self.file_query = None;
+        if let Some(query) = file_query {
+            if let Some(request) = self.file_query.begin(
+                query,
+                limit,
+                &self.config.file_search_exclude,
+                self.config.file_search_everything,
+            ) {
+                // Never leave old paths actionable while a newer request is in flight.
+                let was_showing_files = !self.file_results.is_empty();
                 self.file_results.clear();
+                if !self.file_search.search(request) {
+                    self.file_query.clear();
+                } else if was_showing_files || matches!(scope, FileScope::Only(_)) {
+                    self.file_results.push(search::pending_files());
+                }
             }
-            // Keep the previous file results until the new ones arrive, so the
-            // results below the apps don't flicker on each keystroke.
-            Some(query) if self.file_query.as_deref() != Some(query) => {
-                let exclude = Arc::from(self.config.file_search_exclude.as_slice());
-                self.file_search
-                    .search(query, limit, exclude, self.config.file_search_everything);
-                self.file_query = Some(query.to_string());
-            }
-            Some(_) => {}
+        } else {
+            self.file_query.clear();
+            self.file_results.clear();
         }
 
         self.merge_results();
@@ -1689,7 +1698,7 @@ impl Launcher {
             // Icons are cached even for results that are already outdated.
             self.icons.extend(results.icons);
             if let Some(hits) = results.hits
-                && self.file_query.as_deref() == Some(results.query.as_str())
+                && self.file_query.accepts(&results.request)
             {
                 latest = Some(hits);
             }
