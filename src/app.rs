@@ -3142,7 +3142,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_SHOW
                     | windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_HIDE
             ) {
-                with_launcher(|l| l.wm.retile_all_enabled());
+                with_launcher(|l| l.wm.request_retile());
             }
         }
         WM_APP_SHOW => {

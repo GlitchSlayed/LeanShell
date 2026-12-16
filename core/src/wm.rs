@@ -249,6 +249,80 @@ pub fn detect_mouse_snap_zone(
     None
 }
 
+/// Coalesce lifecycle notifications without a timer. A posted message and a
+/// drag-deferred update are mutually exclusive: at most one refresh is owed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum RetileQueue {
+    #[default]
+    Idle,
+    Posted,
+    Deferred,
+}
+
+impl RetileQueue {
+    /// True asks the caller to post one message. If posting fails, dispatch
+    /// synchronously so a failed post cannot block all subsequent refreshes.
+    pub fn request(&mut self, dragging: bool) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = if dragging { Self::Deferred } else { Self::Posted };
+        !dragging
+    }
+
+    /// A drag may start after the message was posted but before delivery.
+    pub fn dispatch(&mut self, dragging: bool) -> bool {
+        *self = if dragging { Self::Deferred } else { Self::Idle };
+        !dragging
+    }
+
+    /// Ask for one fresh request only when an update was held for this drag.
+    pub fn resume(&mut self) -> bool {
+        if *self == Self::Deferred {
+            *self = Self::Idle;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Retain surviving tile order, append arrivals in enumeration order, and
+/// honor a drag only if the source and the original preview target survived.
+/// Inputs are window identifiers, never numeric slot positions.
+pub fn update_tile_order(order: &mut Vec<isize>, live: &[isize], drop_target: Option<(isize, isize)>) {
+    // A target missing from the prior order was never part of this preview.
+    let drop_target = drop_target.filter(|(_, to)| order.contains(to));
+    let incoming = drop_target.is_some_and(|(from, _)| !order.contains(&from));
+    // Small desktops favor contiguous scans without additional allocations.
+    // A large snapshot benefits from one membership set rather than O(n²).
+    if live.len() < 192 {
+        order.retain(|hwnd| live.contains(hwnd));
+        for &hwnd in live {
+            if !order.contains(&hwnd) {
+                order.push(hwnd);
+            }
+        }
+    } else {
+        let mut arrivals: std::collections::HashSet<_> = live.iter().copied().collect();
+        order.retain(|hwnd| arrivals.remove(hwnd));
+        order.extend(live.iter().copied().filter(|hwnd| arrivals.remove(hwnd)));
+    }
+
+    if let Some((from, to)) = drop_target
+        && from != to
+        && let Some(source) = order.iter().position(|&hwnd| hwnd == from)
+        && let Some(target) = order.iter().position(|&hwnd| hwnd == to)
+    {
+        if incoming {
+            order.remove(source);
+            order.insert(target - usize::from(source < target), from);
+        } else {
+            order.swap(source, target);
+        }
+    }
+}
+
 /// A compact master/stack grid. The same integer model drives a full retile
 /// and a point lookup, with no per-window storage or OS handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -725,6 +799,61 @@ mod tests {
         assert!((ratio - 0.6).abs() < 0.01);
         assert_eq!(infer_master_ratio(work, 10, 50), 0.25);
         assert_eq!(infer_master_ratio(work, 10, 990), 0.75);
+    }
+
+    #[test]
+    fn lifecycle_bursts_post_once_and_resume_after_drag_or_delivery_failure() {
+        let mut queue = RetileQueue::default();
+        assert_eq!((0..10_000).filter(|_| queue.request(false)).count(), 1);
+        assert!(!queue.resume()); // the posted message is still owed
+        assert!(!queue.dispatch(true)); // drag began in the meantime
+        assert!(!queue.request(true));
+        assert!(queue.resume());
+        assert!(!queue.resume());
+        assert!(queue.request(false));
+        assert!(queue.dispatch(false)); // also the synchronous post-failure path
+        assert_eq!(queue, RetileQueue::Idle);
+        assert!(!queue.request(true));
+        assert!(queue.resume());
+        assert!(queue.request(false));
+        assert!(queue.dispatch(false));
+    }
+
+    #[test]
+    fn a_drag_follows_the_previewed_window_not_a_reused_slot() {
+        let mut order = vec![1, 2, 3, 4];
+        update_tile_order(&mut order, &[4, 3, 1, 5], Some((1, 3)));
+        assert_eq!(order, [3, 1, 4, 5]);
+
+        // A lost target must not swap the next occupant of the same slot.
+        update_tile_order(&mut order, &[5, 1, 3, 6], Some((3, 4)));
+        assert_eq!(order, [3, 1, 5, 6]);
+        // A lost source must not displace the remaining target.
+        update_tile_order(&mut order, &[6, 5, 3, 7], Some((1, 5)));
+        assert_eq!(order, [3, 5, 6, 7]);
+        // Cross-monitor arrivals insert before the intended surviving target.
+        update_tile_order(&mut order, &[8, 7, 6, 5, 3], Some((8, 5)));
+        assert_eq!(order, [3, 8, 5, 6, 7]);
+
+        // An unpreviewed newcomer cannot become a swap target.
+        update_tile_order(&mut order, &[7, 5, 3, 9], Some((3, 9)));
+        assert_eq!(order, [3, 5, 7, 9]);
+    }
+
+    #[test]
+    fn large_and_small_tile_orders_keep_stable_survivors_and_unique_arrivals() {
+        for count in [1, 8, 128, 191, 192, 193, 1024] {
+            let mut order: Vec<isize> = (0..count).collect();
+            let mut live: Vec<_> = (count / 4..count + count / 4).rev().collect();
+            let expected: Vec<_> = (count / 4..count).chain((count..count + count / 4).rev()).collect();
+            live.extend_from_within(..1);
+            update_tile_order(&mut order, &live, None);
+            assert_eq!(order, expected);
+            update_tile_order(&mut order, &live, None);
+            assert_eq!(order, expected);
+            update_tile_order(&mut order, &[], None);
+            assert!(order.is_empty());
+        }
     }
 
     #[test]

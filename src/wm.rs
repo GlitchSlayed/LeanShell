@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use leanshell_core::config::{Backdrop, Config};
 use leanshell_core::wm::{
-    DipRect, SnapAction, SnapDirection, SnapZone, SwitcherHit, SwitcherLayout, TileLayout, WmRect,
+    DipRect, RetileQueue, SnapAction, SnapDirection, SnapZone, SwitcherHit, SwitcherLayout, TileLayout, WmRect,
     detect_mouse_snap_zone, infer_master_ratio, next_keyboard_snap, selection_after_close, tile_rects,
+    update_tile_order,
 };
 use leanshell_platform_win::{
     MoveSizeHook, ShellChord, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
@@ -44,6 +45,7 @@ use crate::theme::{self, Palette, Tint};
 const SWITCHER_CLASS: PCWSTR = w!("LeanShell.Switcher");
 const OVERLAY_CLASS: PCWSTR = w!("LeanShell.SnapOverlay");
 pub const WM_DRAG_TIMER: usize = 6;
+const RETILE_ACTION: usize = 3;
 const DRAG_POLL_MS: u32 = 16;
 const EDGE_THRESHOLD_DIP: f32 = 18.0;
 const CORNER_SPAN_DIP: f32 = 96.0;
@@ -1141,7 +1143,7 @@ struct DragSession {
     hwnd: isize,
     start_rect: WmRect,
     preview_snap: Option<SnapZone>,
-    preview_swap_slot: Option<usize>,
+    preview_swap_target: Option<isize>,
     preview_monitor: isize,
 }
 
@@ -1160,6 +1162,7 @@ pub struct WindowManager {
     movesize_hook: Option<MoveSizeHook>,
     drag: Option<DragSession>,
     retiling: bool,
+    retile_queue: RetileQueue,
 }
 
 impl WindowManager {
@@ -1192,6 +1195,7 @@ impl WindowManager {
             movesize_hook: None,
             drag: None,
             retiling: false,
+            retile_queue: RetileQueue::default(),
         };
         mgr.sync_hooks();
         if mgr.enabled && mgr.default_tiling {
@@ -1224,6 +1228,7 @@ impl WindowManager {
             }
         } else {
             self.movesize_hook = None;
+            self.retile_queue = RetileQueue::default();
             self.stop_drag();
         }
     }
@@ -1325,7 +1330,7 @@ impl WindowManager {
         match action {
             1 => self.open_switcher(true, 0, icons),
             2 => self.toggle_tiling_active_monitor(),
-            3 => self.retile_all_enabled(),
+            RETILE_ACTION if self.retile_queue.dispatch(self.drag.is_some()) => self.retile_all_enabled(),
             _ => {}
         }
     }
@@ -1403,7 +1408,8 @@ impl WindowManager {
         state.enabled = !state.enabled;
         let enabled = state.enabled;
         if enabled {
-            state.order = list_tileable_windows_on_monitor(hmon);
+            // Reset ordering, then let the retile enumerate this monitor once.
+            state.order.clear();
             self.retile_monitor(hmon);
         }
         SWITCHER_STATE.with(|cell| {
@@ -1421,6 +1427,28 @@ impl WindowManager {
         });
     }
 
+    /// The UI thread batches lifecycle events; explicit tile commands stay immediate.
+    pub fn request_retile(&mut self) {
+        if !self.enabled
+            || !self.monitors.values().any(|m| m.enabled)
+            || !self.retile_queue.request(self.drag.is_some())
+        {
+            return;
+        }
+        // SAFETY: post only a scalar action to our own launcher; no borrowed
+        // state or cross-thread pointers outlive this call.
+        let posted = unsafe { PostMessageW(Some(self.launcher_hwnd), WM_WM_ACTION, WPARAM(RETILE_ACTION), LPARAM(0)) };
+        if posted.is_err() && self.retile_queue.dispatch(false) {
+            self.retile_all_enabled();
+        }
+    }
+
+    fn resume_retiles(&mut self) {
+        if self.retile_queue.resume() {
+            self.request_retile();
+        }
+    }
+
     pub fn retile_all_enabled(&mut self) {
         if !self.enabled || self.retiling {
             return;
@@ -1436,6 +1464,10 @@ impl WindowManager {
     }
 
     fn retile_monitor(&mut self, hmon: isize) {
+        self.retile_with_drop(hmon, None);
+    }
+
+    fn retile_with_drop(&mut self, hmon: isize, drop_target: Option<(isize, isize)>) {
         if !self.enabled || self.retiling {
             return;
         }
@@ -1446,12 +1478,7 @@ impl WindowManager {
             return;
         }
         let live = list_tileable_windows_on_monitor(hmon);
-        state.order.retain(|hwnd| live.contains(hwnd));
-        for hwnd in live {
-            if !state.order.contains(&hwnd) {
-                state.order.push(hwnd);
-            }
-        }
+        update_tile_order(&mut state.order, &live, drop_target);
         if state.order.is_empty() {
             return;
         }
@@ -1464,10 +1491,10 @@ impl WindowManager {
         for (raw, rect) in slots {
             let hwnd = HWND(raw as _);
             let needs_move = get_visible_window_rect(hwnd).is_none_or(|cur| {
-                (cur.left - rect.left).abs() > 2
-                    || (cur.top - rect.top).abs() > 2
-                    || (cur.width() - rect.width()).abs() > 2
-                    || (cur.height() - rect.height()).abs() > 2
+                cur.left.abs_diff(rect.left) > 2
+                    || cur.top.abs_diff(rect.top) > 2
+                    || cur.width().abs_diff(rect.width()) > 2
+                    || cur.height().abs_diff(rect.height()) > 2
             });
             if needs_move {
                 set_window_rect_exact(hwnd, rect);
@@ -1510,7 +1537,7 @@ impl WindowManager {
                     hwnd: hwnd.0 as isize,
                     start_rect,
                     preview_snap: None,
-                    preview_swap_slot: None,
+                    preview_swap_target: None,
                     preview_monitor: hmon,
                 });
                 // SAFETY: Polling drag cursor at 16 ms only while user is dragging a window.
@@ -1560,15 +1587,15 @@ impl WindowManager {
                     && let Some((slot_idx, rect)) = layout.hit(cursor.x, cursor.y)
                     && state.order[slot_idx] != drag.hwnd
                 {
-                    drag.preview_swap_slot = Some(slot_idx);
+                    drag.preview_swap_target = Some(state.order[slot_idx]);
                     Self::show_overlay(rect);
                     return;
                 }
             }
-            drag.preview_swap_slot = None;
+            drag.preview_swap_target = None;
             Self::hide_overlay();
         } else if is_move {
-            drag.preview_swap_slot = None;
+            drag.preview_swap_target = None;
             let edge_px = (EDGE_THRESHOLD_DIP * scale).round() as i32;
             let corner_px = (CORNER_SPAN_DIP * scale).round() as i32;
             let zone = detect_mouse_snap_zone(cursor.x, cursor.y, mon_bounds, edge_px, corner_px);
@@ -1580,7 +1607,7 @@ impl WindowManager {
             }
         } else {
             drag.preview_snap = None;
-            drag.preview_swap_slot = None;
+            drag.preview_swap_target = None;
             Self::hide_overlay();
         }
     }
@@ -1595,6 +1622,7 @@ impl WindowManager {
             let _ = KillTimer(Some(self.launcher_hwnd), WM_DRAG_TIMER);
         }
         Self::hide_overlay();
+        self.resume_retiles();
 
         if ended_hwnd.0 as isize != drag.hwnd {
             return;
@@ -1615,21 +1643,14 @@ impl WindowManager {
                 .monitors
                 .entry(hmon)
                 .or_insert_with(|| MonitorTileState::new(default_tiling));
-            if let Some(slot_idx) = drag.preview_swap_slot {
-                if let Some(from_idx) = state.order.iter().position(|&h| h == drag.hwnd) {
-                    if slot_idx < state.order.len() {
-                        state.order.swap(from_idx, slot_idx);
-                    }
-                } else {
-                    state.order.insert(slot_idx.min(state.order.len()), drag.hwnd);
-                }
-            } else if is_resize
+            if drag.preview_swap_target.is_none()
+                && is_resize
                 && state.order.first().copied() == Some(drag.hwnd)
                 && let Some(r) = cur_rect
             {
                 state.master_ratio = infer_master_ratio(work, gap_px, r.right);
             }
-            self.retile_monitor(hmon);
+            self.retile_with_drop(hmon, drag.preview_swap_target.map(|target| (drag.hwnd, target)));
         } else if let Some(zone) = drag.preview_snap {
             apply_snap_zone(hwnd, zone, self.gap_dip);
             self.snapped.insert(drag.hwnd, zone);
@@ -1645,6 +1666,7 @@ impl WindowManager {
             let _ = KillTimer(Some(self.launcher_hwnd), WM_DRAG_TIMER);
         }
         Self::hide_overlay();
+        self.resume_retiles();
     }
 
     fn show_overlay(rect: WmRect) {
@@ -1669,6 +1691,7 @@ impl WindowManager {
 
     pub fn shutdown(&mut self) {
         self.movesize_hook = None;
+        self.retile_queue = RetileQueue::default();
         self.stop_drag();
         self.hide_switcher();
         if let Some(prev) = self.styled_foreground.take() {
