@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use leanshell_core::editor::Editor;
+use leanshell_core::{editor::Editor, viewport::Viewport};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -59,6 +59,16 @@ impl Page {
         Self::Search,
         Self::About,
     ];
+
+    fn shortcut(self, vk: u16, reverse: bool) -> Option<Self> {
+        if vk == VK_TAB.0 {
+            let i = Self::ALL.iter().position(|&page| page == self)?;
+            let step = if reverse { Self::ALL.len() - 1 } else { 1 };
+            Some(Self::ALL[(i + step) % Self::ALL.len()])
+        } else {
+            Self::ALL.get(usize::from(vk.checked_sub(u16::from(b'1'))?)).copied()
+        }
+    }
 
     fn from_arg(arg: &str) -> Self {
         match arg.trim().to_ascii_lowercase().as_str() {
@@ -538,8 +548,7 @@ struct SettingsApp {
     page: Page,
     onboarding: bool,
     onboarding_step: usize,
-    scroll_y: f32,
-    max_scroll: f32,
+    viewport: Viewport,
     active_input: ActiveInput,
     exclude_input_buf: String,
     status_message: String,
@@ -587,8 +596,7 @@ impl SettingsApp {
             page: initial_page,
             onboarding: welcome,
             onboarding_step: 0,
-            scroll_y: 0.0,
-            max_scroll: 0.0,
+            viewport: Viewport::default(),
             active_input: ActiveInput::None,
             exclude_input_buf: String::new(),
             status_message: String::new(),
@@ -647,13 +655,29 @@ impl SettingsApp {
         }
     }
 
+    fn invalidate_layout(&mut self) {
+        // Input messages can precede WM_PAINT. Never dispatch an old button
+        // after a resize, an async action change, a page switch or a scroll.
+        self.hits.clear();
+        self.hovered = None;
+        self.invalidate();
+    }
+
+    fn select_page(&mut self, page: Page) {
+        self.page = page;
+        self.viewport = Viewport::default();
+        self.status_message.clear();
+    }
+
     fn paint(&mut self) {
         let p = self.palette();
-        let prev_hits = std::mem::take(&mut self.hits);
-        let hovered_action = self.hovered.and_then(|idx| prev_hits.get(idx)).map(|(_, a)| a.clone());
-        let mut new_hits = Vec::with_capacity(prev_hits.len());
+        // Reuse the previous frame's storage; only a larger layout can grow it.
+        let mut new_hits = std::mem::take(&mut self.hits);
+        let hovered_action = self.hovered.and_then(|idx| new_hits.get(idx)).map(|(_, a)| a.clone());
+        new_hits.clear();
+        let relayout;
 
-        let (res, new_max_scroll) = {
+        let res = {
             let target = match self.renderer.ensure_target(self.hwnd) {
                 Ok(t) => t,
                 Err(_) => return,
@@ -661,26 +685,24 @@ impl SettingsApp {
             let rt = target.rt.clone();
             let brush = target.brush.clone();
             let formats = self.renderer.formats.clone();
-            let mut updated_max_scroll = self.max_scroll;
 
             // SAFETY: Paired BeginPaint/EndDraw on valid HWND render target.
-            let end_res = unsafe {
+            unsafe {
                 rt.BeginDraw();
                 rt.Clear(Some(&p.bg));
                 let size = rt.GetSize();
 
-                if self.onboarding {
+                let content_h = if self.onboarding {
                     draw_onboarding(
                         &rt,
                         &brush,
                         &formats,
                         &p,
                         size.width,
-                        size.height,
                         self.onboarding_step,
                         self,
                         &mut new_hits,
-                    );
+                    )
                 } else {
                     draw_sidebar(
                         &rt,
@@ -715,48 +737,48 @@ impl SettingsApp {
                         &mut new_hits,
                     );
                     rt.PopAxisAlignedClip();
-
-                    let view_h = (size.height - CONTENT_PAD * 2.0).max(100.0);
-                    updated_max_scroll = (content_h - view_h).max(0.0);
-                    let effective_scroll = self.scroll_y.min(updated_max_scroll);
-                    if updated_max_scroll > 0.0 {
-                        let ratio = view_h / content_h.max(view_h);
-                        let thumb_h = (size.height * ratio).max(28.0);
-                        let thumb_y = (effective_scroll / updated_max_scroll) * (size.height - thumb_h);
-                        brush.SetColor(&p.scrollbar);
-                        rt.FillRoundedRectangle(
-                            &Rect {
-                                x: size.width - 7.0,
-                                y: thumb_y + 2.0,
-                                w: 4.0,
-                                h: thumb_h - 4.0,
-                            }
-                            .rounded(2.0),
-                            &brush,
-                        );
-                    }
+                    content_h
+                };
+                let view_h = (size.height - CONTENT_PAD * 2.0).max(1.0);
+                relayout = self.viewport.layout(content_h, view_h);
+                if self.viewport.limit() > 0.0 && size.height >= 8.0 {
+                    let ratio = view_h / content_h;
+                    let thumb_h = (size.height * ratio).max(28.0).min(size.height);
+                    let thumb_y = (self.viewport.offset() / self.viewport.limit()) * (size.height - thumb_h);
+                    brush.SetColor(&p.scrollbar);
+                    rt.FillRoundedRectangle(
+                        &Rect {
+                            x: size.width - 7.0,
+                            y: thumb_y + 2.0,
+                            w: 4.0,
+                            h: thumb_h - 4.0,
+                        }
+                        .rounded(2.0),
+                        &brush,
+                    );
                 }
 
                 rt.EndDraw(None, None)
-            };
-            (end_res, updated_max_scroll)
+            }
         };
 
         self.hits = new_hits;
-        self.max_scroll = new_max_scroll;
-        if self.scroll_y > self.max_scroll {
-            self.scroll_y = self.max_scroll;
-        }
-
-        if let Err(e) = res
-            && e.code() == D2DERR_RECREATE_TARGET
-        {
-            self.renderer.target = None;
-            self.invalidate();
+        if let Err(e) = res {
+            self.hits.clear();
+            self.hovered = None;
+            if e.code() == D2DERR_RECREATE_TARGET {
+                self.renderer.target = None;
+                self.invalidate();
+            }
+        } else if relayout {
+            self.invalidate_layout();
         }
     }
 
     fn handle_click(&mut self, dip_x: f32, dip_y: f32) {
+        if self.hits.is_empty() {
+            return;
+        }
         let Some(action) = self
             .hits
             .iter()
@@ -765,7 +787,7 @@ impl SettingsApp {
             .map(|(_, a)| a.clone())
         else {
             self.commit_active_text();
-            self.invalidate();
+            self.invalidate_layout();
             return;
         };
 
@@ -782,12 +804,7 @@ impl SettingsApp {
         }
 
         match action {
-            HitAction::SelectPage(page) => {
-                self.page = page;
-                self.scroll_y = 0.0;
-                self.hovered = None;
-                self.status_message.clear();
-            }
+            HitAction::SelectPage(page) => self.select_page(page),
             HitAction::ToggleAutostart => {
                 let next = !self.autostart;
                 match crate::system::set_autostart(next) {
@@ -971,6 +988,7 @@ impl SettingsApp {
                 }
             }
             HitAction::OnboardingNext => {
+                self.viewport = Viewport::default();
                 if self.onboarding_step < 2 {
                     self.onboarding_step += 1;
                 } else {
@@ -979,10 +997,10 @@ impl SettingsApp {
             }
             HitAction::OnboardingFinish => {
                 self.onboarding = false;
-                self.page = Page::General;
+                self.select_page(Page::General);
             }
         }
-        self.invalidate();
+        self.invalidate_layout();
     }
 
     fn commit_exclude_add(&mut self) {
@@ -1035,7 +1053,7 @@ impl SettingsApp {
             if vk == VK_ESCAPE.0 {
                 self.active_input = ActiveInput::None;
                 self.status_message.clear();
-                self.invalidate();
+                self.invalidate_layout();
                 return true;
             }
             if let Some(key_name) = vk_to_hotkey_name(vk) {
@@ -1056,9 +1074,32 @@ impl SettingsApp {
                         self.status_message = e;
                     }
                 }
-                self.invalidate();
+                self.invalidate_layout();
             }
             return true;
+        }
+
+        if !self.onboarding && (vk == VK_TAB.0 || (u16::from(b'1')..=u16::from(b'6')).contains(&vk)) {
+            // SAFETY: Read modifier state for this key message on the UI thread.
+            let down = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+                GetKeyState(key.0.into()) < 0
+            };
+            // AltGr can arrive as Ctrl+Alt on international keyboards. Do not
+            // navigate away while the user types a URL or a folder name.
+            let shift = down(VK_SHIFT);
+            if down(VK_CONTROL)
+                && !down(VK_MENU)
+                && !down(VK_LWIN)
+                && !down(VK_RWIN)
+                && (!shift || vk == VK_TAB.0)
+                && let Some(page) = self.page.shortcut(vk, shift)
+            {
+                if self.commit_active_text() {
+                    self.select_page(page);
+                }
+                self.invalidate_layout();
+                return true;
+            }
         }
 
         if let ActiveInput::Text { field, editor } = &mut self.active_input {
@@ -1094,7 +1135,17 @@ impl SettingsApp {
             self.invalidate();
             return true;
         }
-        false
+        let moved = match vk {
+            x if x == VK_PRIOR.0 => self.viewport.page(false),
+            x if x == VK_NEXT.0 => self.viewport.page(true),
+            x if x == VK_HOME.0 => self.viewport.edge(false),
+            x if x == VK_END.0 => self.viewport.edge(true),
+            _ => return false,
+        };
+        if moved {
+            self.invalidate_layout();
+        }
+        true
     }
 
     fn handle_char(&mut self, ch_code: u16) -> bool {
@@ -1149,7 +1200,7 @@ impl SettingsApp {
                 }
             }
         }
-        self.invalidate();
+        self.invalidate_layout();
     }
 }
 
@@ -1478,11 +1529,6 @@ impl<'a> Layout<'a> {
         }
     }
 
-    unsafe fn draw_card_frame(&mut self, h: f32, title: &str, desc: &str) -> Rect {
-        // SAFETY: The caller is in an active draw pass on this target.
-        unsafe { self.card_labels(h, title, desc, 210.0, 38.0, false) }
-    }
-
     // Side controls and full-width inputs reserve different label areas.
     unsafe fn card_labels(
         &mut self,
@@ -1550,8 +1596,8 @@ impl<'a> Layout<'a> {
     unsafe fn toggle(&mut self, title: &str, desc: &str, on: bool, action: HitAction) {
         // SAFETY: Active BeginDraw on self.rt.
         unsafe {
-            let h = if desc.is_empty() { 48.0 } else { 62.0 };
-            let r = self.draw_card_frame(h, title, desc);
+            let h = if desc.is_empty() { 48.0 } else { 72.0 };
+            let r = self.card_labels(h, title, desc, 86.0, 38.0, false);
             let sw = Rect {
                 x: r.x + r.w - 58.0,
                 y: r.y + (r.h - 24.0) * 0.5,
@@ -1591,9 +1637,9 @@ impl<'a> Layout<'a> {
     ) {
         // SAFETY: Active BeginDraw on self.rt.
         unsafe {
-            let r = self.draw_card_frame(78.0, title, desc);
+            let r = self.card_labels(104.0, title, desc, 28.0, 72.0, false);
             let pill_w = ((r.w - 28.0) / opts.len() as f32).min(148.0);
-            let row_y = r.y + 42.0;
+            let row_y = r.y + 68.0;
             let mut px = r.x + 14.0;
             for (val, label) in opts {
                 let pr = Rect {
@@ -1631,22 +1677,22 @@ impl<'a> Layout<'a> {
         let (min, max) = (*range.start(), *range.end());
         // SAFETY: Active BeginDraw on self.rt.
         unsafe {
-            let r = self.draw_card_frame(62.0, title, desc);
+            let r = self.card_labels(72.0, title, desc, 162.0, 38.0, false);
             let minus = Rect {
                 x: r.x + r.w - 134.0,
-                y: r.y + 17.0,
+                y: r.y + (r.h - 28.0) * 0.5,
                 w: 28.0,
                 h: 28.0,
             };
             let plus = Rect {
                 x: r.x + r.w - 42.0,
-                y: r.y + 17.0,
+                y: r.y + (r.h - 28.0) * 0.5,
                 w: 28.0,
                 h: 28.0,
             };
             let val_r = Rect {
                 x: r.x + r.w - 104.0,
-                y: r.y + 17.0,
+                y: r.y + (r.h - 28.0) * 0.5,
                 w: 60.0,
                 h: 28.0,
             };
@@ -1690,10 +1736,10 @@ impl<'a> Layout<'a> {
     unsafe fn button_row(&mut self, title: &str, desc: &str, btn_label: &str, danger: bool, action: HitAction) {
         // SAFETY: Active BeginDraw on self.rt.
         unsafe {
-            let r = self.draw_card_frame(62.0, title, desc);
+            let r = self.card_labels(72.0, title, desc, 188.0, 38.0, false);
             let br = Rect {
                 x: r.x + r.w - 160.0,
-                y: r.y + 16.0,
+                y: r.y + (r.h - 30.0) * 0.5,
                 w: 146.0,
                 h: 30.0,
             };
@@ -1704,6 +1750,39 @@ impl<'a> Layout<'a> {
             draw_text(self.rt, btn_label, &self.fm.center_small, br.d2d(), self.brush);
             self.hits.push((br, action));
         }
+    }
+
+    unsafe fn presets(
+        &mut self,
+        width: f32,
+        options: &[(&'static str, &'static str)],
+        action: impl Fn(&'static str) -> HitAction,
+    ) {
+        let mut x = self.x;
+        for &(value, name) in options {
+            if x + width > self.x + self.w {
+                x = self.x;
+                self.y += 32.0;
+            }
+            let r = Rect {
+                x,
+                y: self.y,
+                w: width,
+                h: 26.0,
+            };
+            // SAFETY: This row is drawn within the caller's active BeginDraw.
+            unsafe {
+                self.brush.SetColor(&self.p.pill_bg);
+                self.rt.FillRoundedRectangle(&r.rounded(6.0), self.brush);
+                self.brush.SetColor(&self.p.card_border);
+                self.rt.DrawRoundedRectangle(&r.rounded(6.0), self.brush, 1.0, None);
+                self.brush.SetColor(&self.p.text);
+                draw_text(self.rt, name, &self.fm.center_small, r.d2d(), self.brush);
+            }
+            self.hits.push((r, action(value)));
+            x += width + 6.0;
+        }
+        self.y += 38.0;
     }
 
     unsafe fn text_box_card(
@@ -1773,13 +1852,13 @@ unsafe fn draw_onboarding(
     fm: &Formats,
     p: &Palette,
     w: f32,
-    _h: f32,
     step: usize,
     app: &SettingsApp,
     hits: &mut Vec<(Rect, HitAction)>,
-) {
+) -> f32 {
     let cw = (w - 80.0).clamp(400.0, 620.0);
     let cx = (w - cw) * 0.5;
+    let start_y = 44.0 - app.viewport.offset();
     let mut layout = Layout {
         rt,
         brush,
@@ -1787,7 +1866,7 @@ unsafe fn draw_onboarding(
         p,
         x: cx,
         w: cw,
-        y: 44.0,
+        y: start_y,
         hits,
         hovered_idx: app.hovered,
     };
@@ -1875,6 +1954,7 @@ unsafe fn draw_onboarding(
             action,
         );
     }
+    (layout.y - start_y) + (44.0 - CONTENT_PAD)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,7 +1969,7 @@ unsafe fn draw_page_content(
     app: &SettingsApp,
     hits: &mut Vec<(Rect, HitAction)>,
 ) -> f32 {
-    let start_y = CONTENT_PAD - app.scroll_y;
+    let start_y = CONTENT_PAD - app.viewport.offset();
     let mut l = Layout {
         rt,
         brush,
@@ -2141,37 +2221,21 @@ unsafe fn draw_page_content(
                 );
 
                 // Quick border swatches
-                let mut sx = l.x;
-                for (hex, name) in [
-                    ("#0891B2", "Cyan"),
-                    ("#2563EB", "Blue"),
-                    ("#10B981", "Emerald"),
-                    ("#F59E0B", "Amber"),
-                    ("#EF4444", "Red"),
-                    ("", "Default"),
-                ] {
-                    let sr = Rect {
-                        x: sx,
-                        y: l.y,
-                        w: 72.0,
-                        h: 26.0,
-                    };
-                    l.brush.SetColor(&l.p.pill_bg);
-                    l.rt.FillRoundedRectangle(&sr.rounded(6.0), l.brush);
-                    l.brush.SetColor(&l.p.card_border);
-                    l.rt.DrawRoundedRectangle(&sr.rounded(6.0), l.brush, 1.0, None);
-                    l.brush.SetColor(&l.p.text);
-                    draw_text(l.rt, name, &l.fm.center_small, sr.d2d(), l.brush);
-                    l.hits.push((
-                        sr,
-                        HitAction::ApplyColorSwatch {
-                            key: "wm_border_color",
-                            value: hex,
-                        },
-                    ));
-                    sx += 78.0;
-                }
-                l.y += 38.0;
+                l.presets(
+                    72.0,
+                    &[
+                        ("#0891B2", "Cyan"),
+                        ("#2563EB", "Blue"),
+                        ("#10B981", "Emerald"),
+                        ("#F59E0B", "Amber"),
+                        ("#EF4444", "Red"),
+                        ("", "Default"),
+                    ],
+                    |value| HitAction::ApplyColorSwatch {
+                        key: "wm_border_color",
+                        value,
+                    },
+                );
             }
             Page::Appearance => {
                 l.heading(
@@ -2201,36 +2265,20 @@ unsafe fn draw_page_content(
                     app,
                 );
 
-                let mut sx = l.x;
-                for (hex, name) in [
-                    ("", "Default"),
-                    ("#0F172ACC", "Slate"),
-                    ("#1E3A8AC0", "Cobalt"),
-                    ("#134E4AC0", "Teal"),
-                    ("#312E81C0", "Indigo"),
-                ] {
-                    let sr = Rect {
-                        x: sx,
-                        y: l.y,
-                        w: 80.0,
-                        h: 26.0,
-                    };
-                    l.brush.SetColor(&l.p.pill_bg);
-                    l.rt.FillRoundedRectangle(&sr.rounded(6.0), l.brush);
-                    l.brush.SetColor(&l.p.card_border);
-                    l.rt.DrawRoundedRectangle(&sr.rounded(6.0), l.brush, 1.0, None);
-                    l.brush.SetColor(&l.p.text);
-                    draw_text(l.rt, name, &l.fm.center_small, sr.d2d(), l.brush);
-                    l.hits.push((
-                        sr,
-                        HitAction::ApplyColorSwatch {
-                            key: "dock_color",
-                            value: hex,
-                        },
-                    ));
-                    sx += 86.0;
-                }
-                l.y += 40.0;
+                l.presets(
+                    80.0,
+                    &[
+                        ("", "Default"),
+                        ("#0F172ACC", "Slate"),
+                        ("#1E3A8AC0", "Cobalt"),
+                        ("#134E4AC0", "Teal"),
+                        ("#312E81C0", "Indigo"),
+                    ],
+                    |value| HitAction::ApplyColorSwatch {
+                        key: "dock_color",
+                        value,
+                    },
+                );
                 l.banner(
                     "Renderer: 100% Native Win32 + Direct2D (no external UI toolkit runtime).",
                     false,
@@ -2250,29 +2298,16 @@ unsafe fn draw_page_content(
                     app,
                 );
 
-                let mut sx = l.x;
-                for (url, name) in [
-                    ("https://www.google.com/search?q={query}", "Google"),
-                    ("https://duckduckgo.com/?q={query}", "DuckDuckGo"),
-                    ("https://www.bing.com/search?q={query}", "Bing"),
-                    ("https://kagi.com/search?q={query}", "Kagi"),
-                ] {
-                    let pr = Rect {
-                        x: sx,
-                        y: l.y,
-                        w: 96.0,
-                        h: 26.0,
-                    };
-                    l.brush.SetColor(&l.p.pill_bg);
-                    l.rt.FillRoundedRectangle(&pr.rounded(6.0), l.brush);
-                    l.brush.SetColor(&l.p.card_border);
-                    l.rt.DrawRoundedRectangle(&pr.rounded(6.0), l.brush, 1.0, None);
-                    l.brush.SetColor(&l.p.text);
-                    draw_text(l.rt, name, &l.fm.center_small, pr.d2d(), l.brush);
-                    l.hits.push((pr, HitAction::ApplySearchPreset(url)));
-                    sx += 102.0;
-                }
-                l.y += 38.0;
+                l.presets(
+                    96.0,
+                    &[
+                        ("https://www.google.com/search?q={query}", "Google"),
+                        ("https://duckduckgo.com/?q={query}", "DuckDuckGo"),
+                        ("https://www.bing.com/search?q={query}", "Bing"),
+                        ("https://kagi.com/search?q={query}", "Kagi"),
+                    ],
+                    HitAction::ApplySearchPreset,
+                );
 
                 l.toggle(
                     "File Search (? prefix)",
@@ -2560,7 +2595,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let width = (lparam.0 & 0xFFFF) as u32;
             let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
             app.renderer.resize(width, height);
-            app.invalidate();
+            app.invalidate_layout();
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -2579,7 +2614,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            app.invalidate();
+            app.invalidate_layout();
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -2641,8 +2676,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
-            app.scroll_y = (app.scroll_y - delta * 0.45).clamp(0.0, app.max_scroll);
-            app.invalidate();
+            if app.viewport.scroll(-delta * 0.45) {
+                app.invalidate_layout();
+            }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -2712,6 +2748,21 @@ mod tests {
             draft.type_unit(32);
             assert_eq!(draft.pending_change(&config), None);
         }
+    }
+
+    #[test]
+    fn page_shortcuts_follow_the_sidebar_in_both_directions() {
+        let mut page = Page::General;
+        for (i, expected) in Page::ALL.iter().enumerate() {
+            assert_eq!(&page, expected);
+            assert_eq!(page.shortcut(u16::from(b'1') + i as u16, false), Some(page));
+            let next = page.shortcut(VK_TAB.0, false).unwrap();
+            assert_eq!(next.shortcut(VK_TAB.0, true), Some(page));
+            page = next;
+        }
+        assert_eq!(page, Page::General);
+        assert_eq!(page.shortcut(u16::from(b'0'), false), None);
+        assert_eq!(page.shortcut(u16::from(b'7'), false), None);
     }
 
     #[test]

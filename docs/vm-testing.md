@@ -22,6 +22,7 @@ This is a verification checklist, not a record of a Windows test run. Use a disp
 
 Use the standalone Settings executable from this build in a disposable guest with a test profile. Settings can create and edit a configuration file. Do not change startup, shell registration, service or hook options for these checks.
 
+- Cycle the six pages with Ctrl+Tab and Ctrl+Shift+Tab, or jump directly with Ctrl+1 through Ctrl+6. Outside a text field, test Page Up/Down, Home and End on short and long pages. Scroll to the end, maximize the window, and confirm both labels and hit areas realign. The onboarding pages should scroll too.
 - On **Search**, type a folder name containing a supplementary character such as `build😀`. Check Left, Right, Delete and Backspace treat that character as one unit. Esc discards the draft. Enter adds one exclusion and keeps the field ready for another. Remove the test entry.
 - Enter an invalid color or remove `{query}` from the URL. Enter or clicking elsewhere must keep the draft editable, leave the saved value intact and show the reason next to the field. Esc restores the saved value. Merely focusing a field and leaving it unchanged must not rewrite the file. Check descriptions and errors stay clear of the input at 100% and 150% scaling.
 

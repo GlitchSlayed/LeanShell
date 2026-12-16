@@ -44,6 +44,8 @@ A successful app launch clears the completed search, including the query behind 
 
 The default dock follows the pointer's display and hides automatically. For a panel, set `display_mode = "panel"` and choose a `panel_edge`. Edit the existing keys in `%APPDATA%\leanshell\config.toml` or use **LeanShell Settings**. Nightly uses `%APPDATA%\leanshell-nightly\config.toml`. See the [default configuration](core/src/default-config.toml) for the available options.
 
+In Settings, **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through pages. **Ctrl+1** through **Ctrl+6** jump to a page in sidebar order. Use **Page Up/Down** or **Home/End** to scroll outside a text field. While editing, **Enter** applies the text and **Esc** discards the draft.
+
 - **File search** can use a running Everything instance or the Windows Search index. A shallow scan of common profile folders provides limited fallback coverage. This is not a full-drive index.
 - **Updates** are automatic by default in supported standalone stable installs. Set `auto_update = "off"` to turn off scheduled checks. Package-managed installs use their package manager.
 - **Shell ownership** is separate from appearance. Choosing a panel, disabling the dock or setting an old `companion` value is not a safe preview mode.
