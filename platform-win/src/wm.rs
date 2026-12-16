@@ -106,6 +106,11 @@ pub fn get_visible_window_rect(hwnd: HWND) -> Option<WmRect> {
 /// Moves and resizes `hwnd` to match `target` visually, compensating for Windows 11's
 /// invisible DWM shadow/resize border margins.
 pub fn set_window_rect_exact(hwnd: HWND, target: WmRect) {
+    // Transient display changes can leave no work area. Never restore or
+    // reposition an application to an empty rectangle.
+    if target.width() == 0 || target.height() == 0 {
+        return;
+    }
     // SAFETY: Restoring/querying/repositioning an external window handle safely.
     unsafe {
         if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() {

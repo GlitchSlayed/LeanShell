@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use leanshell_core::config::{Backdrop, Config};
 use leanshell_core::wm::{
-    DipRect, SnapAction, SnapDirection, SnapZone, SwitcherHit, SwitcherLayout, WmRect, compute_tile_rects,
-    detect_mouse_snap_zone, hit_tile_slot, infer_master_ratio, next_keyboard_snap, selection_after_close,
+    DipRect, SnapAction, SnapDirection, SnapZone, SwitcherHit, SwitcherLayout, TileLayout, WmRect,
+    detect_mouse_snap_zone, infer_master_ratio, next_keyboard_snap, selection_after_close, tile_rects,
 };
 use leanshell_platform_win::{
     MoveSizeHook, ShellChord, active_monitor_work_rect, apply_snap_zone, cursor_monitor_work_rect,
@@ -816,6 +816,10 @@ impl OverlayState {
     }
 
     fn show(&mut self, rect: WmRect) {
+        if rect.width() == 0 || rect.height() == 0 {
+            self.hide();
+            return;
+        }
         if self.visible && self.current_rect == rect {
             return;
         }
@@ -1455,7 +1459,7 @@ impl WindowManager {
         let sample_hwnd = HWND(state.order[0] as _);
         let (_, _, work, dpi) = monitor_work_rect_for_window(sample_hwnd);
         let gap_px = ((self.gap_dip as f32) * (dpi as f32 / 96.0)).round() as i32;
-        let slots = compute_tile_rects(&state.order, work, gap_px, state.master_ratio);
+        let slots = tile_rects(&state.order, work, gap_px, state.master_ratio);
         self.retiling = true;
         for (raw, rect) in slots {
             let hwnd = HWND(raw as _);
@@ -1551,12 +1555,13 @@ impl WindowManager {
                 && let Some(state) = self.monitors.get(&hmon)
                 && state.order.len() > 1
             {
-                let slots = compute_tile_rects(&state.order, work, gap_px, state.master_ratio);
-                if let Some(slot_idx) = hit_tile_slot(&slots, cursor.x, cursor.y)
-                    && slots[slot_idx].0 != drag.hwnd
+                // Active drag ticks need one target, not a fresh list of all windows.
+                if let Some(layout) = TileLayout::new(state.order.len(), work, gap_px, state.master_ratio)
+                    && let Some((slot_idx, rect)) = layout.hit(cursor.x, cursor.y)
+                    && state.order[slot_idx] != drag.hwnd
                 {
                     drag.preview_swap_slot = Some(slot_idx);
-                    Self::show_overlay(slots[slot_idx].1);
+                    Self::show_overlay(rect);
                     return;
                 }
             }

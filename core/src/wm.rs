@@ -21,12 +21,12 @@ impl WmRect {
     }
 
     pub const fn width(self) -> i32 {
-        let w = self.right - self.left;
+        let w = self.right.saturating_sub(self.left);
         if w > 0 { w } else { 0 }
     }
 
     pub const fn height(self) -> i32 {
-        let h = self.bottom - self.top;
+        let h = self.bottom.saturating_sub(self.top);
         if h > 0 { h } else { 0 }
     }
 
@@ -37,16 +37,36 @@ impl WmRect {
     /// Insets the rectangle on all sides without inverting edges.
     pub const fn inset(self, pad: i32) -> Self {
         let pad = if pad > 0 { pad } else { 0 };
-        let left = self.left + pad;
-        let top = self.top + pad;
-        let right = self.right - pad;
-        let bottom = self.bottom - pad;
+        let x = if pad > self.width() / 2 { self.width() / 2 } else { pad };
+        let y = if pad > self.height() / 2 {
+            self.height() / 2
+        } else {
+            pad
+        };
+        self.inset_axes(x, y)
+    }
+
+    const fn inset_axes(self, x: i32, y: i32) -> Self {
+        let left = self.left + x;
+        let top = self.top + y;
         Self {
             left,
             top,
-            right: if right > left { right } else { left },
-            bottom: if bottom > top { bottom } else { top },
+            right: if self.right > left { self.right - x } else { left },
+            bottom: if self.bottom > top { self.bottom - y } else { top },
         }
+    }
+}
+
+/// Reserve two outside margins and one gutter between adjacent slots. Keep
+/// the requested spacing whenever every tile still has at least one pixel.
+/// If it no longer fits, prioritize windows over gaps on that axis.
+fn axis_gap(length: i32, slots: i32, requested: i32) -> i32 {
+    let max = (length - slots).max(0) / slots.saturating_add(1);
+    if requested <= max {
+        requested.max(0)
+    } else {
+        max.min(length / slots / 4)
     }
 }
 
@@ -67,14 +87,22 @@ pub enum SnapZone {
 impl SnapZone {
     /// Computes the pixel rectangle inside `work` with `gap` spacing.
     pub fn rect(self, work: WmRect, gap: i32) -> WmRect {
-        let gap = gap.max(0);
-        let inner = work.inset(gap);
-        let half_w = (inner.width() - gap).max(0) / 2;
-        let half_h = (inner.height() - gap).max(0) / 2;
-        let left_r = inner.left + half_w;
-        let right_l = left_r + gap;
-        let top_b = inner.top + half_h;
-        let bottom_t = top_b + gap;
+        let gx = axis_gap(work.width(), 2, gap);
+        let gy = axis_gap(work.height(), 2, gap);
+        let inner = work.inset_axes(gx, gy);
+        // A one-pixel axis cannot be divided; either side gets that pixel.
+        let (left_r, right_l) = if inner.width() < 2 {
+            (inner.right, inner.left)
+        } else {
+            let edge = inner.left + (inner.width() - gx) / 2;
+            (edge, edge + gx)
+        };
+        let (top_b, bottom_t) = if inner.height() < 2 {
+            (inner.bottom, inner.top)
+        } else {
+            let edge = inner.top + (inner.height() - gy) / 2;
+            (edge, edge + gy)
+        };
 
         match self {
             SnapZone::LeftHalf => WmRect::new(inner.left, inner.top, left_r, inner.bottom),
@@ -187,15 +215,15 @@ pub fn detect_mouse_snap_zone(
     let edge = edge_threshold.max(1);
     let corner = corner_span.max(edge);
 
-    let near_left = x < monitor.left + edge;
-    let near_right = x >= monitor.right - edge;
-    let near_top = y < monitor.top + edge;
-    let near_bottom = y >= monitor.bottom - edge;
+    let near_left = x < monitor.left.saturating_add(edge);
+    let near_right = x >= monitor.right.saturating_sub(edge);
+    let near_top = y < monitor.top.saturating_add(edge);
+    let near_bottom = y >= monitor.bottom.saturating_sub(edge);
 
-    let in_top_corner = y < monitor.top + corner;
-    let in_bottom_corner = y >= monitor.bottom - corner;
-    let in_left_corner = x < monitor.left + corner;
-    let in_right_corner = x >= monitor.right - corner;
+    let in_top_corner = y < monitor.top.saturating_add(corner);
+    let in_bottom_corner = y >= monitor.bottom.saturating_sub(corner);
+    let in_left_corner = x < monitor.left.saturating_add(corner);
+    let in_right_corner = x >= monitor.right.saturating_sub(corner);
 
     if (near_left && in_top_corner) || (near_top && in_left_corner) {
         return Some(SnapZone::TopLeft);
@@ -221,43 +249,117 @@ pub fn detect_mouse_snap_zone(
     None
 }
 
-/// Computes Master-Stack tiled rectangles inside `work` with `gap` spacing.
-///
-/// Window 0 takes the left master column (`master_ratio` clamped to `0.25..=0.75`);
-/// remaining windows stack vertically in the right column.
+/// A compact master/stack grid. The same integer model drives a full retile
+/// and a point lookup, with no per-window storage or OS handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileLayout {
+    inner: WmRect,
+    master_right: i32,
+    stack_left: i32,
+    stack_count: i32,
+    gap_y: i32,
+    base_h: i32,
+    extra: i32,
+}
+
+impl TileLayout {
+    /// Decline a layout when even gapless one-pixel slots cannot fit.
+    pub fn new(count: usize, work: WmRect, gap: i32, master_ratio: f32) -> Option<Self> {
+        let stack_count = i32::try_from(count.checked_sub(1)?).ok()?;
+        let cols = if stack_count > 0 { 2 } else { 1 };
+        let rows = stack_count.max(1);
+        if work.right.checked_sub(work.left)? < cols || work.bottom.checked_sub(work.top)? < rows {
+            return None;
+        }
+        let gx = axis_gap(work.width(), cols, gap);
+        let gap_y = axis_gap(work.height(), rows, gap);
+        let inner = work.inset_axes(gx, gap_y);
+        let master_right = if stack_count == 0 {
+            inner.right
+        } else {
+            let ratio = if master_ratio.is_finite() {
+                master_ratio.clamp(0.25, 0.75)
+            } else {
+                0.5
+            };
+            let usable_w = inner.width() - gx;
+            let master_w = ((usable_w as f32) * ratio).round() as i32;
+            inner.left + master_w.clamp(1, usable_w - 1)
+        };
+        let usable_h = inner.height() - gap_y * (rows - 1);
+        Some(Self {
+            inner,
+            master_right,
+            stack_left: if stack_count > 0 {
+                master_right + gx
+            } else {
+                inner.right
+            },
+            stack_count,
+            gap_y,
+            base_h: usable_h / rows,
+            extra: usable_h % rows,
+        })
+    }
+
+    pub fn slot(&self, index: usize) -> Option<WmRect> {
+        if index == 0 {
+            return Some(WmRect::new(
+                self.inner.left,
+                self.inner.top,
+                self.master_right,
+                self.inner.bottom,
+            ));
+        }
+        let row = i32::try_from(index - 1).ok()?;
+        if row >= self.stack_count {
+            return None;
+        }
+        // Leftover pixels belong to the first rows, not the last row.
+        let top = self.inner.top + row * (self.base_h + self.gap_y) + row.min(self.extra);
+        let bottom = top + self.base_h + i32::from(row < self.extra);
+        Some(WmRect::new(self.stack_left, top, self.inner.right, bottom))
+    }
+
+    /// Locate a preview slot in constant time, including mixed-height rows.
+    pub fn hit(&self, x: i32, y: i32) -> Option<(usize, WmRect)> {
+        if !self.inner.contains(x, y) {
+            return None;
+        }
+        let index = if x < self.master_right {
+            0
+        } else {
+            if x < self.stack_left || self.stack_count == 0 {
+                return None;
+            }
+            let offset = y - self.inner.top;
+            let stride = self.base_h + self.gap_y;
+            let tall_region = self.extra * stride + self.extra;
+            let row = if offset < tall_region {
+                offset / (stride + 1)
+            } else {
+                self.extra + (offset - tall_region) / stride
+            };
+            row as usize + 1
+        };
+        // Reject inter-row gutters as well as the outer margins.
+        let rect = self.slot(index)?;
+        rect.contains(x, y).then_some((index, rect))
+    }
+}
+
+/// Enumerate slots in the current window order without creating a second list.
+pub fn tile_rects(hwnds: &[isize], work: WmRect, gap: i32, master_ratio: f32) -> impl Iterator<Item = (isize, WmRect)> {
+    let layout = TileLayout::new(hwnds.len(), work, gap, master_ratio);
+    hwnds
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, &hwnd)| layout.as_ref()?.slot(index).map(|rect| (hwnd, rect)))
+}
+
+/// Compatibility helper for callers that need to retain a snapshot.
 pub fn compute_tile_rects(hwnds: &[isize], work: WmRect, gap: i32, master_ratio: f32) -> Vec<(isize, WmRect)> {
-    let n = hwnds.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let gap = gap.max(0);
-    let inner = work.inset(gap);
-    if n == 1 {
-        return vec![(hwnds[0], inner)];
-    }
-
-    let ratio = master_ratio.clamp(0.25, 0.75);
-    let usable_w = (inner.width() - gap).max(0);
-    let master_w = ((usable_w as f32) * ratio).round() as i32;
-    let master_right = inner.left + master_w;
-    let stack_left = master_right + gap;
-
-    let mut out = Vec::with_capacity(n);
-    out.push((hwnds[0], WmRect::new(inner.left, inner.top, master_right, inner.bottom)));
-
-    let stack_count = (n - 1) as i32;
-    let usable_h = (inner.height() - gap * (stack_count - 1)).max(0);
-    let base_h = usable_h / stack_count;
-    let extra = usable_h % stack_count;
-
-    let mut y = inner.top;
-    for (idx, &hwnd) in hwnds[1..].iter().enumerate() {
-        let h = base_h + if (idx as i32) < extra { 1 } else { 0 };
-        let bottom = if idx == n - 2 { inner.bottom } else { y + h };
-        out.push((hwnd, WmRect::new(stack_left, y, inner.right, bottom)));
-        y = bottom + gap;
-    }
-    out
+    tile_rects(hwnds, work, gap, master_ratio).collect()
 }
 
 /// Returns the slot index under screen coordinate `(x, y)` in a tiled layout.
@@ -267,10 +369,10 @@ pub fn hit_tile_slot(slots: &[(isize, WmRect)], x: i32, y: i32) -> Option<usize>
 
 /// Infers an updated master split ratio after a mouse resize sets the master right edge.
 pub fn infer_master_ratio(work: WmRect, gap: i32, new_master_right: i32) -> f32 {
-    let gap = gap.max(0);
-    let inner = work.inset(gap);
+    let gap = axis_gap(work.width(), 2, gap);
+    let inner = work.inset_axes(gap, 0);
     let usable_w = (inner.width() - gap).max(1);
-    ((new_master_right - inner.left) as f32 / usable_w as f32).clamp(0.25, 0.75)
+    (new_master_right.saturating_sub(inner.left) as f32 / usable_w as f32).clamp(0.25, 0.75)
 }
 
 /// Floating-point DIP rectangle used by the Direct2D `Alt+Tab` / `Win+Tab` switcher.
@@ -623,6 +725,96 @@ mod tests {
         assert!((ratio - 0.6).abs() < 0.01);
         assert_eq!(infer_master_ratio(work, 10, 50), 0.25);
         assert_eq!(infer_master_ratio(work, 10, 990), 0.75);
+    }
+
+    #[test]
+    fn dense_stacks_reduce_only_unusable_spacing_and_keep_the_original_order() {
+        let work = WmRect::new(-1366, -200, 0, 528);
+        let handles: Vec<_> = (0..100).collect();
+        for count in [1, 2, 3, 32, 60, 100] {
+            let tiles = compute_tile_rects(&handles[..count], work, 12, 0.55);
+            let layout = TileLayout::new(count, work, 12, 0.55).unwrap();
+            assert_eq!(tiles.len(), count);
+            assert!(layout.slot(count).is_none());
+            for (index, &(hwnd, tile)) in tiles.iter().enumerate() {
+                assert_eq!(hwnd, handles[index]);
+                assert!(tile.width() > 0 && tile.height() > 0);
+                assert!(work.contains(tile.left, tile.top));
+                assert!(work.contains(tile.right - 1, tile.bottom - 1));
+                assert_eq!(layout.hit(tile.left, tile.top), Some((index, tile)));
+                assert_eq!(layout.hit(tile.right - 1, tile.bottom - 1), Some((index, tile)));
+                if index > 0 {
+                    assert_eq!(tile.left - tiles[0].1.right, 12);
+                }
+                if index > 1 {
+                    assert!(tile.top >= tiles[index - 1].1.bottom);
+                    if count <= 32 {
+                        assert_eq!(tile.top - tiles[index - 1].1.bottom, 12);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tile_hits_match_every_rect_and_gutter_on_uneven_grids() {
+        let work = WmRect::new(-19, -7, 18, 46);
+        let ids: Vec<_> = (0..15).collect();
+        for count in [1, 2, 3, 4, 7, 15] {
+            for gap in [-1, 0, 1, 3, 5, 12, i32::MAX] {
+                for ratio in [0.25, 0.55, 0.75, f32::NAN] {
+                    let slots = compute_tile_rects(&ids[..count], work, gap, ratio);
+                    let layout = TileLayout::new(count, work, gap, ratio).unwrap();
+                    for y in work.top - 1..=work.bottom {
+                        for x in work.left - 1..=work.right {
+                            let expected = hit_tile_slot(&slots, x, y).map(|i| (i, slots[i].1));
+                            assert_eq!(layout.hit(x, y), expected, "count={count} gap={gap} point={x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_impossible_and_extreme_work_areas_do_not_create_bad_targets() {
+        assert!(TileLayout::new(0, WmRect::new(0, 0, 4, 4), 0, 0.5).is_none());
+        assert!(TileLayout::new(1, WmRect::default(), 0, 0.5).is_none());
+        assert!(TileLayout::new(2, WmRect::new(0, 0, 1, 4), 0, 0.5).is_none());
+        assert!(TileLayout::new(6, WmRect::new(0, 0, 4, 4), 8, 0.5).is_none());
+        let invalid = WmRect::new(i32::MIN, 0, i32::MAX, 1);
+        assert!(TileLayout::new(2, invalid, 0, 0.5).is_none());
+        let large = TileLayout::new(2, WmRect::new(0, 0, 2, i32::MAX), 0, 0.5).unwrap();
+        assert_eq!(large.hit(1, i32::MAX - 1).unwrap().0, 1);
+        for work in [
+            WmRect::new(-1, -1, 0, 0),
+            WmRect::new(0, 0, 2, 3),
+            WmRect::new(i32::MIN, i32::MIN, i32::MIN + 33, i32::MIN + 50),
+            WmRect::new(i32::MAX - 54, i32::MAX - 27, i32::MAX, i32::MAX),
+        ] {
+            for gap in [-10, 0, 8, 32, i32::MAX] {
+                let inset = work.inset(gap);
+                assert!(inset.left <= inset.right && inset.top <= inset.bottom);
+                assert!(inset.right <= work.right && inset.bottom <= work.bottom);
+                for zone in [
+                    SnapZone::LeftHalf,
+                    SnapZone::RightHalf,
+                    SnapZone::TopHalf,
+                    SnapZone::BottomHalf,
+                    SnapZone::TopLeft,
+                    SnapZone::TopRight,
+                    SnapZone::BottomLeft,
+                    SnapZone::BottomRight,
+                    SnapZone::Maximize,
+                ] {
+                    let rect = zone.rect(work, gap);
+                    assert!(rect.width() >= 1 && rect.height() >= 1);
+                    assert!(work.contains(rect.left, rect.top));
+                    assert!(work.contains(rect.right - 1, rect.bottom - 1));
+                }
+                let _ = detect_mouse_snap_zone(work.left, work.top, work, gap, gap);
+            }
+        }
     }
 
     #[test]
