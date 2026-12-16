@@ -162,7 +162,7 @@ impl ActiveInput {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitAction {
     SelectPage(Page),
     ToggleAutostart,
@@ -201,6 +201,101 @@ enum HitAction {
     RestartAfterUpdate,
     OnboardingNext,
     OnboardingFinish,
+}
+
+impl HitAction {
+    // Only ordinary controls participate. Never add a keyboard shortcut to
+    // shell registration, hotkey capture, startup, bulk removal or install.
+    fn tab_stop(self) -> bool {
+        match self {
+            Self::ToggleBool { key } => matches!(
+                key,
+                "show_recent"
+                    | "dock"
+                    | "dock_autohide"
+                    | "dock_search_button"
+                    | "wm_enabled"
+                    | "wm_tiling"
+                    | "wm_borders"
+                    | "file_search"
+                    | "file_search_everything"
+            ),
+            Self::SetChoice { key, .. } => matches!(
+                key,
+                "theme"
+                    | "display_mode"
+                    | "position"
+                    | "panel_edge"
+                    | "panel_align"
+                    | "dock_screen"
+                    | "window_list"
+                    | "backdrop"
+                    | "auto_update"
+            ),
+            Self::StepInt { key, .. } => {
+                matches!(key, "max_results" | "dock_icon_size" | "wm_gap" | "update_check_hours")
+            }
+            Self::ActivateText { .. }
+            | Self::ApplyColorSwatch { .. }
+            | Self::ApplySearchPreset(_)
+            | Self::AddExcludeFolder
+            | Self::RemoveExcludeFolder(_)
+            | Self::OpenConfig
+            | Self::OpenGithub
+            | Self::OpenBugReport
+            | Self::OnboardingNext
+            | Self::OnboardingFinish => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ControlFocus {
+    target: Option<HitAction>,
+    painted: bool,
+}
+
+impl ControlFocus {
+    fn advance(&mut self, hits: &[(Rect, HitAction)], reverse: bool) {
+        let mut stops = hits
+            .iter()
+            .map(|(_, action)| *action)
+            .filter(|action| action.tab_stop());
+        let mut first = None;
+        let mut found = self.target.is_none();
+        self.painted = false;
+        while let Some(action) = if reverse { stops.next_back() } else { stops.next() } {
+            first.get_or_insert(action);
+            if found {
+                self.target = Some(action);
+                return;
+            }
+            found = Some(action) == self.target;
+        }
+        self.target = first;
+    }
+
+    fn activation(&self, space: bool, repeat: bool) -> Option<HitAction> {
+        let action = self.target?;
+        if !self.painted || repeat || !action.tab_stop() {
+            return None;
+        }
+        // A space used to enter a field would also generate WM_CHAR.
+        if space && !matches!(action, HitAction::ToggleBool { .. } | HitAction::SetChoice { .. }) {
+            return None;
+        }
+        Some(action)
+    }
+
+    fn rect(&mut self, hits: &[(Rect, HitAction)]) -> Option<Rect> {
+        let target = self.target?;
+        if let Some((rect, _)) = hits.iter().find(|(_, action)| *action == target) {
+            return Some(*rect);
+        }
+        *self = Self::default();
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,6 +653,7 @@ struct SettingsApp {
     update_busy: bool,
     bg_queue: Arc<Mutex<Vec<BgEvent>>>,
     hits: Vec<(Rect, HitAction)>,
+    focus: ControlFocus,
     hovered: Option<usize>,
     tracking_mouse: bool,
 }
@@ -610,6 +706,7 @@ impl SettingsApp {
             update_busy: false,
             bg_queue: Arc::new(Mutex::new(Vec::new())),
             hits: Vec::new(),
+            focus: ControlFocus::default(),
             hovered: None,
             tracking_mouse: false,
         };
@@ -659,12 +756,14 @@ impl SettingsApp {
         // Input messages can precede WM_PAINT. Never dispatch an old button
         // after a resize, an async action change, a page switch or a scroll.
         self.hits.clear();
+        self.focus.painted = false;
         self.hovered = None;
         self.invalidate();
     }
 
     fn select_page(&mut self, page: Page) {
         self.page = page;
+        self.focus = ControlFocus::default();
         self.viewport = Viewport::default();
         self.status_message.clear();
     }
@@ -673,9 +772,11 @@ impl SettingsApp {
         let p = self.palette();
         // Reuse the previous frame's storage; only a larger layout can grow it.
         let mut new_hits = std::mem::take(&mut self.hits);
-        let hovered_action = self.hovered.and_then(|idx| new_hits.get(idx)).map(|(_, a)| a.clone());
+        let hovered_action = self.hovered.and_then(|idx| new_hits.get(idx)).map(|(_, a)| *a);
         new_hits.clear();
-        let relayout;
+        self.focus.painted = false;
+        let mut relayout;
+        let mut drew_focus = false;
 
         let res = {
             let target = match self.renderer.ensure_target(self.hwnd) {
@@ -758,6 +859,25 @@ impl SettingsApp {
                     );
                 }
 
+                if !relayout && let Some(r) = self.focus.rect(&new_hits) {
+                    relayout = self.viewport.reveal(r.y - CONTENT_PAD, r.h);
+                    if !relayout
+                        && r.x >= 3.0
+                        && r.y >= 3.0
+                        && r.x + r.w + 3.0 <= size.width
+                        && r.y + r.h + 3.0 <= size.height
+                    {
+                        let ring = Rect {
+                            x: r.x - 2.0,
+                            y: r.y - 2.0,
+                            w: r.w + 4.0,
+                            h: r.h + 4.0,
+                        };
+                        brush.SetColor(&p.accent);
+                        rt.DrawRoundedRectangle(&ring.rounded(8.0), &brush, 2.0, None);
+                        drew_focus = true;
+                    }
+                }
                 rt.EndDraw(None, None)
             }
         };
@@ -772,6 +892,8 @@ impl SettingsApp {
             }
         } else if relayout {
             self.invalidate_layout();
+        } else {
+            self.focus.painted = drew_focus;
         }
     }
 
@@ -779,18 +901,23 @@ impl SettingsApp {
         if self.hits.is_empty() {
             return;
         }
+        self.focus = ControlFocus::default();
         let Some(action) = self
             .hits
             .iter()
             .rev()
             .find(|(r, _)| r.contains(dip_x, dip_y))
-            .map(|(_, a)| a.clone())
+            .map(|(_, a)| *a)
         else {
             self.commit_active_text();
             self.invalidate_layout();
             return;
         };
 
+        self.activate(action);
+    }
+
+    fn activate(&mut self, action: HitAction) {
         if matches!((&self.active_input, &action),
             (ActiveInput::Text { field, .. }, HitAction::ActivateText { field: next }) if field == next
         ) {
@@ -898,6 +1025,8 @@ impl SettingsApp {
                 }
             }
             HitAction::RemoveExcludeFolder(idx) => {
+                // The next folder may inherit the same row index.
+                self.focus = ControlFocus::default();
                 let mut list = self.config.file_search_exclude.clone();
                 if idx < list.len() {
                     list.remove(idx);
@@ -988,6 +1117,7 @@ impl SettingsApp {
                 }
             }
             HitAction::OnboardingNext => {
+                self.focus = ControlFocus::default();
                 self.viewport = Viewport::default();
                 if self.onboarding_step < 2 {
                     self.onboarding_step += 1;
@@ -1048,7 +1178,25 @@ impl SettingsApp {
         true
     }
 
-    fn handle_key_down(&mut self, vk: u16) -> bool {
+    fn focus_next(&mut self, reverse: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        if let ActiveInput::Text { field, .. } = self.active_input {
+            self.focus.target = Some(HitAction::ActivateText { field });
+        }
+        if self.commit_active_text() {
+            self.focus.advance(&self.hits, reverse);
+        }
+        self.invalidate();
+    }
+
+    fn handle_key_down(&mut self, vk: u16, repeat: bool) -> bool {
+        // Enter can move focus into a text editor. Do not let the very same
+        // keypress immediately commit that draft or add an exclusion.
+        if repeat && vk == VK_RETURN.0 {
+            return true;
+        }
         if matches!(self.active_input, ActiveInput::HotkeyCapture) {
             if vk == VK_ESCAPE.0 {
                 self.active_input = ActiveInput::None;
@@ -1079,26 +1227,39 @@ impl SettingsApp {
             return true;
         }
 
-        if !self.onboarding && (vk == VK_TAB.0 || (u16::from(b'1')..=u16::from(b'6')).contains(&vk)) {
+        if vk == VK_TAB.0 || vk == VK_RETURN.0 || vk == VK_SPACE.0 || (u16::from(b'1')..=u16::from(b'6')).contains(&vk)
+        {
             // SAFETY: Read modifier state for this key message on the UI thread.
             let down = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
                 GetKeyState(key.0.into()) < 0
             };
-            // AltGr can arrive as Ctrl+Alt on international keyboards. Do not
-            // navigate away while the user types a URL or a folder name.
-            let shift = down(VK_SHIFT);
-            if down(VK_CONTROL)
-                && !down(VK_MENU)
-                && !down(VK_LWIN)
-                && !down(VK_RWIN)
-                && (!shift || vk == VK_TAB.0)
-                && let Some(page) = self.page.shortcut(vk, shift)
-            {
-                if self.commit_active_text() {
-                    self.select_page(page);
+            // AltGr can arrive as Ctrl+Alt on international keyboards.
+            if !down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN) {
+                let shift = down(VK_SHIFT);
+                if down(VK_CONTROL) {
+                    if !self.onboarding
+                        && (!shift || vk == VK_TAB.0)
+                        && let Some(page) = self.page.shortcut(vk, shift)
+                    {
+                        if self.commit_active_text() {
+                            self.select_page(page);
+                        }
+                        self.invalidate_layout();
+                        return true;
+                    }
+                } else if vk == VK_TAB.0 {
+                    self.focus_next(shift);
+                    return true;
+                } else if !shift
+                    && matches!(self.active_input, ActiveInput::None)
+                    && (vk == VK_RETURN.0 || vk == VK_SPACE.0)
+                    && self.focus.target.is_some()
+                {
+                    if let Some(action) = self.focus.activation(vk == VK_SPACE.0, repeat) {
+                        self.activate(action);
+                    }
+                    return true;
                 }
-                self.invalidate_layout();
-                return true;
             }
         }
 
@@ -1135,6 +1296,11 @@ impl SettingsApp {
             self.invalidate();
             return true;
         }
+        if vk == VK_ESCAPE.0 && self.focus.target.is_some() {
+            self.focus = ControlFocus::default();
+            self.invalidate();
+            return true;
+        }
         let moved = match vk {
             x if x == VK_PRIOR.0 => self.viewport.page(false),
             x if x == VK_NEXT.0 => self.viewport.page(true),
@@ -1143,6 +1309,7 @@ impl SettingsApp {
             _ => return false,
         };
         if moved {
+            self.focus = ControlFocus::default();
             self.invalidate_layout();
         }
         true
@@ -2677,6 +2844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
             if app.viewport.scroll(-delta * 0.45) {
+                app.focus = ControlFocus::default();
                 app.invalidate_layout();
             }
             LRESULT(0)
@@ -2684,11 +2852,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KILLFOCUS => {
             if let ActiveInput::Text { editor, .. } = &mut app.active_input {
                 editor.cancel_pending_utf16();
+            } else if matches!(app.active_input, ActiveInput::HotkeyCapture) {
+                app.active_input = ActiveInput::None;
+                app.status_message.clear();
+                app.invalidate_layout();
+            }
+            if app.focus.target.is_some() {
+                app.focus = ControlFocus::default();
+                app.invalidate();
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if app.handle_key_down(wparam.0 as u16) {
+            // WM_KEYDOWN bit 30 is set if this is a repeated press.
+            if app.handle_key_down(wparam.0 as u16, lparam.0 & (1 << 30) != 0) {
                 LRESULT(0)
             } else {
                 // SAFETY: Unhandled keys go to DefWindowProcW.
@@ -2696,7 +2873,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_CHAR => {
-            if app.handle_char(wparam.0 as u16) {
+            let unit = wparam.0 as u16;
+            if app.handle_char(unit) || (app.focus.target.is_some() && matches!(unit, 9 | 13 | 32)) {
                 LRESULT(0)
             } else {
                 // SAFETY: Unhandled characters go to DefWindowProcW.
@@ -2747,6 +2925,60 @@ mod tests {
             draft.type_unit(8);
             draft.type_unit(32);
             assert_eq!(draft.pending_change(&config), None);
+        }
+    }
+
+    #[test]
+    fn tab_order_skips_system_actions_and_only_activates_painted_targets() {
+        let r = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+        };
+        let field = HitAction::ActivateText {
+            field: TextField::SearchUrl,
+        };
+        let toggle = HitAction::ToggleBool { key: "show_recent" };
+        let hits = [
+            (r, HitAction::RegisterExclusiveShell),
+            (r, field),
+            (r, HitAction::InstallUpdate),
+            (r, toggle),
+        ];
+        let mut focus = ControlFocus::default();
+        focus.advance(&hits, false);
+        assert_eq!(focus.target, Some(field));
+        assert_eq!(focus.activation(false, false), None);
+        focus.painted = true;
+        assert_eq!(focus.activation(true, false), None);
+        assert_eq!(focus.activation(false, true), None);
+        assert_eq!(focus.activation(false, false), Some(field));
+        focus.advance(&hits, true);
+        assert_eq!(focus.target, Some(toggle));
+        assert!(!focus.painted);
+        focus.painted = true;
+        assert_eq!(focus.activation(true, false), Some(toggle));
+        focus.advance(&hits, false);
+        assert_eq!(focus.target, Some(field));
+        assert!(focus.rect(&hits[2..]).is_none());
+        assert!(focus.target.is_none());
+        focus.advance(&hits[..1], false);
+        assert!(focus.target.is_none());
+        for action in [
+            HitAction::ToggleAutostart,
+            HitAction::SetChoice {
+                key: "shell_mode",
+                value: "exclusive",
+            },
+            HitAction::UnregisterExclusiveShell,
+            HitAction::StartHotkeyCapture,
+            HitAction::ToggleBool { key: "watchdog" },
+            HitAction::ToggleBool { key: "claim_win_key" },
+            HitAction::UnpinAll,
+            HitAction::RestartAfterUpdate,
+        ] {
+            assert!(!action.tab_stop());
         }
     }
 

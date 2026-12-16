@@ -29,6 +29,20 @@ impl Viewport {
         self.move_to(self.offset + delta)
     }
 
+    /// Reveal a control whose top is relative to the currently drawn view.
+    /// Prefer the top of oversized controls so successive frames cannot
+    /// oscillate between two impossible alignments.
+    pub fn reveal(&mut self, top: f32, height: f32) -> bool {
+        let bottom = top + height;
+        if top < 0.0 || height > self.height {
+            self.scroll(top)
+        } else if bottom > self.height {
+            self.scroll(bottom - self.height)
+        } else {
+            false
+        }
+    }
+
     pub fn page(&mut self, forward: bool) -> bool {
         self.scroll(if forward { self.height } else { -self.height })
     }
@@ -48,6 +62,24 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revealing_controls_moves_minimally_without_oscillating() {
+        let mut view = Viewport::default();
+        view.layout(1200.0, 400.0);
+        assert!(!view.reveal(10.0, 30.0));
+        assert!(view.reveal(380.0, 45.0));
+        assert_eq!(view.offset(), 25.0);
+        assert!(!view.reveal(355.0, 45.0));
+        assert!(view.reveal(-15.0, 45.0));
+        assert_eq!(view.offset(), 10.0);
+        assert!(view.reveal(100.0, 550.0));
+        assert!(!view.reveal(0.0, 550.0));
+        assert_eq!(view.offset(), 110.0);
+        assert!(view.reveal(900.0, 700.0));
+        assert_eq!(view.offset(), view.limit());
+        assert!(!view.reveal(210.0, 700.0));
+    }
 
     #[test]
     fn layout_correction_requires_only_one_extra_frame() {
