@@ -1,12 +1,15 @@
 //! Win32 placement and live labels for the dock's window picker.
 
-use super::{PanelEdge, State, logic};
+use super::State;
 pub(super) use leanshell_core::dock::window_page::WindowPage;
-use windows::Win32::Foundation::LPARAM;
+use leanshell_core::{WmRect, dock::window_page::WindowBounds};
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+};
 
 impl State {
     fn sync_window_labels(&mut self, slot: usize) -> Option<bool> {
@@ -44,15 +47,14 @@ impl State {
             self.hide_windows();
             return;
         }
-        let anchor = self.item_rect(slot);
-        let gap = (6.0 * scale).round() as i32;
-        let edge = self.effective_edge();
-        let available = match edge {
-            PanelEdge::Top => info.rcWork.bottom - gap - (anchor.bottom + gap),
-            PanelEdge::Bottom => anchor.top - gap - (info.rcWork.top + gap),
-            PanelEdge::Left | PanelEdge::Right => (info.rcWork.bottom - info.rcWork.top) - 2 * gap,
-        };
-        let capacity = logic::window_list_rows(available, scale, logic::LIST_PAD.1);
+        let rect = |r: RECT| WmRect::new(r.left, r.top, r.right, r.bottom);
+        let bounds = WindowBounds::new(
+            rect(info.rcWork),
+            rect(self.item_rect(slot)),
+            self.effective_edge(),
+            scale,
+        );
+        let capacity = bounds.capacity();
         if capacity == 0 {
             self.hide_windows();
             return;
@@ -62,50 +64,38 @@ impl State {
             self.hide_windows();
             return;
         }
-        let Ok((width, height)) = self.windows_renderer.measure_windows(&self.windows_page.rows) else {
+        // Paged lists have fixed width. Skip one DirectWrite layout per
+        // row on every page turn and visible-title refresh.
+        let text_width = if self.windows_page.paged() {
+            0.0
+        } else if let Ok(width) = self.windows_renderer.measure_window_text(&self.windows_page.rows) {
+            width
+        } else {
             self.hide_windows();
             return;
         };
-        let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
-        let (x, y) = match edge {
-            PanelEdge::Top => (
-                ((anchor.left + anchor.right - width) / 2)
-                    .min(info.rcWork.right - gap - width)
-                    .max(info.rcWork.left + gap),
-                anchor.bottom + gap,
-            ),
-            PanelEdge::Bottom => (
-                ((anchor.left + anchor.right - width) / 2)
-                    .min(info.rcWork.right - gap - width)
-                    .max(info.rcWork.left + gap),
-                anchor.top - gap - height,
-            ),
-            PanelEdge::Left => (
-                anchor.right + gap,
-                ((anchor.top + anchor.bottom - height) / 2)
-                    .min(info.rcWork.bottom - gap - height)
-                    .max(info.rcWork.top + gap),
-            ),
-            PanelEdge::Right => (
-                anchor.left - gap - width,
-                ((anchor.top + anchor.bottom - height) / 2)
-                    .min(info.rcWork.bottom - gap - height)
-                    .max(info.rcWork.top + gap),
-            ),
+        let Some(rect) = bounds.place(&self.windows_page, text_width) else {
+            self.hide_windows();
+            return;
         };
         self.hide_tip();
         self.windows_hover = self.windows_hover.filter(|&row| row < self.windows_page.rows.len());
         // SAFETY: this thread owns the non-activating window list and positions it in physical pixels.
         unsafe {
-            let _ = SetWindowPos(
+            if SetWindowPos(
                 self.windows,
                 Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+            .is_err()
+            {
+                self.hide_windows();
+                return;
+            }
             let _ = InvalidateRect(Some(self.windows), None, false);
         }
     }
@@ -113,7 +103,11 @@ impl State {
     /// The row of the window list under a popup pointer position.
     pub(super) fn windows_hit(&self, lp: LPARAM) -> Option<usize> {
         let scale = self.dpi as f32 / 96.0;
+        let mut client = RECT::default();
+        // SAFETY: The current popup supplies its client bounds to writable stack storage.
+        unsafe { GetClientRect(self.windows, &mut client) }.ok()?;
+        let x = (lp.0 as i16) as f32 / scale;
         let y = ((lp.0 >> 16) as i16) as f32 / scale;
-        self.windows_page.hit(y)
+        self.windows_page.hit(x, y, client.right as f32 / scale)
     }
 }

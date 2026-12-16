@@ -141,7 +141,7 @@ fn every_window_can_be_selected_even_on_one_row_displays() {
                     for index in 0..page.rows.len() {
                         let y = ((LIST_PAD.1 + (index as f32 + 0.5) * LIST_ROW) * scale).round() as i32;
                         assert!(y < available);
-                        let row = page.hit(y as f32 / scale).unwrap();
+                        let row = page.hit(50.0, y as f32 / scale, 100.0).unwrap();
                         assert_eq!(row, index);
                         if let Some(target) = page.target(row) {
                             seen.insert(target);
@@ -164,4 +164,77 @@ fn every_window_can_be_selected_even_on_one_row_displays() {
         }
     }
     println!("Checked {hits} window row centers");
+}
+
+#[test]
+fn window_pages_stay_inside_work_area_and_keep_the_footer_still() {
+    use leanshell_core::{PanelEdge, WmRect, dock::window_page::WindowBounds};
+    let mut checks = 0;
+    for dpi in DPIS {
+        let scale = dpi as f32 / 96.0;
+        let gap = (6.0 * scale).round() as i32;
+        let tile = (44.0 * scale).round() as i32;
+        for (x, y) in [(0, 0), (-2480, -1400), (1720, -330)] {
+            for (w, h) in [(220, 360), (384, 700), (720, 1024), (1920, 1080), (3840, 2160)] {
+                let work = WmRect::new(x, y, x + w, y + h);
+                let safe = work.inset(gap);
+                for edge in [PanelEdge::Top, PanelEdge::Bottom, PanelEdge::Left, PanelEdge::Right] {
+                    // An AppBar can reserve space outside rcWork, or a floating
+                    // dock can sit inside it. Include corner and central anchors.
+                    for offset in [0, tile] {
+                        for pos in [0, 1, 2] {
+                            let left = match edge {
+                                PanelEdge::Left => x - offset,
+                                PanelEdge::Right => x + w - tile + offset,
+                                _ => x + (w - tile) * pos / 2,
+                            };
+                            let top = match edge {
+                                PanelEdge::Top => y - offset,
+                                PanelEdge::Bottom => y + h - tile + offset,
+                                _ => y + (h - tile) * pos / 2,
+                            };
+                            let anchor = WmRect::new(left, top, left + tile, top + tile);
+                            let bounds = WindowBounds::new(work, anchor, edge, scale);
+                            let cap = bounds.capacity();
+                            assert!(cap >= 2);
+                            let mut page = WindowPage::default();
+                            page.open(0..(cap as isize + 3));
+                            page.fit(cap);
+                            let rect = bounds.place(&page, 21.0).unwrap();
+                            assert!(page.paged());
+                            assert!(page.advance(cap - 1));
+                            page.fit(cap);
+                            assert_eq!(bounds.place(&page, 800.0), Some(rect));
+                            assert!(safe.contains(rect.left, rect.top));
+                            assert!(safe.contains(rect.right - 1, rect.bottom - 1));
+                            match edge {
+                                PanelEdge::Left => assert!(rect.left >= anchor.right + gap),
+                                PanelEdge::Right => assert!(rect.right <= anchor.left - gap),
+                                PanelEdge::Top => assert!(rect.top >= anchor.bottom + gap),
+                                PanelEdge::Bottom => assert!(rect.bottom <= anchor.top - gap),
+                            }
+                            let width = rect.width() as f32 / scale;
+                            let row = LIST_PAD.1 + (cap as f32 - 0.5) * LIST_ROW;
+                            assert_eq!(page.hit(0.0, row, width), None);
+                            assert_eq!(page.hit(width - LIST_PAD.0, row, width), None);
+                            assert_eq!(page.hit(width / 2.0, row, width), Some(cap - 1));
+                            page.open([7]);
+                            page.fit(cap);
+                            assert!(!page.paged());
+                            let small = bounds.place(&page, 21.0).unwrap();
+                            assert!(small.width() <= rect.width());
+                            assert!(small.height() < rect.height());
+                            checks += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tiny = WmRect::new(0, 0, 16, 14);
+    for scale in [0.0, 1.0, 2.0, f32::NAN] {
+        let bounds = WindowBounds::new(tiny, tiny, PanelEdge::Bottom, scale);
+        assert_eq!(bounds.capacity(), 0);
+    }
+    println!("Checked {checks} window picker anchor and page transitions");
 }

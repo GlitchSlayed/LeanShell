@@ -379,8 +379,8 @@ impl Renderer {
         })
     }
 
-    /// The window list's window size in DIPs.
-    pub fn measure_windows(&mut self, rows: &[String]) -> Result<(f32, f32)> {
+    /// Text width in DIPs for a list that fits on a single page.
+    pub fn measure_window_text(&mut self, rows: &[String]) -> Result<f32> {
         let mut width = 0.0f32;
         for row in rows {
             leanshell_render::text::encode_label(&mut self.label_units, row);
@@ -396,10 +396,7 @@ impl Renderer {
                 width = width.max(metrics.widthIncludingTrailingWhitespace);
             }
         }
-        Ok((
-            width.ceil().min(logic::LIST_TEXT_MAX) + 2.0 * logic::LIST_PAD.0,
-            rows.len() as f32 * logic::LIST_ROW + 2.0 * logic::LIST_PAD.1,
-        ))
+        Ok(width)
     }
 
     /// Draws the desktop pill: a dot per desktop, the current one long, then its name.

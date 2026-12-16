@@ -1,8 +1,76 @@
 //! Keep the initial window order stable while the foreground changes. Only
 //! visible rows own labels; the navigation row never owns a window handle.
 
-use super::{LIST_PAD, LIST_ROW};
+use super::{LIST_PAD, LIST_ROW, LIST_TEXT_MAX, window_list_rows};
+use crate::{PanelEdge, WmRect};
 use std::fmt::Write;
+
+/// Physical work area on the usable side of the hovered dock item. Reserve
+/// the same margin at screen edges as between the icon and the list.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowBounds {
+    area: WmRect,
+    anchor: WmRect,
+    edge: PanelEdge,
+    scale: f32,
+}
+
+impl WindowBounds {
+    pub fn new(work: WmRect, anchor: WmRect, edge: PanelEdge, scale: f32) -> Self {
+        let gap = (6.0 * scale).round() as i32;
+        let mut area = work.inset(gap);
+        match edge {
+            PanelEdge::Top => area.top = area.top.max(anchor.bottom.saturating_add(gap)),
+            PanelEdge::Bottom => area.bottom = area.bottom.min(anchor.top.saturating_sub(gap)),
+            PanelEdge::Left => area.left = area.left.max(anchor.right.saturating_add(gap)),
+            PanelEdge::Right => area.right = area.right.min(anchor.left.saturating_sub(gap)),
+        }
+        Self {
+            area,
+            anchor,
+            edge,
+            scale,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        if !self.scale.is_finite() || self.scale <= 0.0 || self.area.width() as f32 <= 2.0 * LIST_PAD.0 * self.scale {
+            return 0;
+        }
+        window_list_rows(self.area.height(), self.scale, LIST_PAD.1)
+    }
+
+    /// The renderer clips titles at the inner row. A page turn always
+    /// retains the same outer bounds even when the next titles are shorter.
+    pub fn place(&self, page: &WindowPage, text_width: f32) -> Option<WmRect> {
+        let n = page.rows.len();
+        if n == 0 || n > self.capacity() {
+            return None;
+        }
+        let text = if page.paged() {
+            LIST_TEXT_MAX
+        } else {
+            text_width.ceil().clamp(1.0, LIST_TEXT_MAX)
+        };
+        let width = (((text + 2.0 * LIST_PAD.0) * self.scale).ceil() as i32).min(self.area.width());
+        let height = ((n as f32 * LIST_ROW + 2.0 * LIST_PAD.1) * self.scale).ceil() as i32;
+        let area = self.area;
+        let center = |start: i32, end: i32, len: i32, lo: i32, hi: i32| {
+            start.midpoint(end).saturating_sub(len / 2).clamp(lo, hi - len)
+        };
+        let x = match self.edge {
+            PanelEdge::Left => area.left,
+            PanelEdge::Right => area.right - width,
+            _ => center(self.anchor.left, self.anchor.right, width, area.left, area.right),
+        };
+        let y = match self.edge {
+            PanelEdge::Top => area.top,
+            PanelEdge::Bottom => area.bottom - height,
+            _ => center(self.anchor.top, self.anchor.bottom, height, area.top, area.bottom),
+        };
+        Some(WmRect::new(x, y, x + width, y + height))
+    }
+}
 
 #[derive(Default)]
 pub struct WindowPage {
@@ -62,7 +130,16 @@ impl WindowPage {
         Some(changed)
     }
 
-    pub fn hit(&self, y: f32) -> Option<usize> {
+    pub fn paged(&self) -> bool {
+        self.visible < self.targets.len()
+    }
+
+    /// Same half-open row as the Direct2D highlight. Horizontal padding
+    /// must never focus or close a window, even on a middle click.
+    pub fn hit(&self, x: f32, y: f32, width: f32) -> Option<usize> {
+        if !(LIST_PAD.0..width - LIST_PAD.0).contains(&x) {
+            return None;
+        }
         let row = (y - LIST_PAD.1) / LIST_ROW;
         (row >= 0.0 && row < self.rows.len() as f32).then_some(row as usize)
     }
@@ -147,7 +224,7 @@ mod tests {
         assert_eq!(page.target(0), Some(11));
         page.clear();
         page.fit(0);
-        assert_eq!(page.hit(LIST_PAD.1), None);
+        assert_eq!(page.hit(50.0, LIST_PAD.1, 100.0), None);
         assert_eq!(page.target(0), None);
         assert!(!page.scroll(-120));
     }
@@ -162,9 +239,13 @@ mod tests {
         assert_eq!(page.refresh(title), Some(true));
         assert_eq!(&page.rows[..2], ["one", "two"]);
         assert_eq!(page.refresh(title), Some(false));
-        assert_eq!(page.hit(LIST_PAD.1 - 0.1), None);
-        assert_eq!(page.hit(LIST_PAD.1 + LIST_ROW), Some(1));
-        assert_eq!(page.hit(LIST_PAD.1 + 3.0 * LIST_ROW), None);
+        for x in [-40.0, 0.0, LIST_PAD.0 - 0.01, 100.0 - LIST_PAD.0, 100.0] {
+            assert_eq!(page.hit(x, LIST_PAD.1, 100.0), None);
+        }
+        assert_eq!(page.hit(LIST_PAD.0, LIST_PAD.1, 100.0), Some(0));
+        assert_eq!(page.hit(50.0, LIST_PAD.1 - 0.1, 100.0), None);
+        assert_eq!(page.hit(50.0, LIST_PAD.1 + LIST_ROW, 100.0), Some(1));
+        assert_eq!(page.hit(50.0, LIST_PAD.1 + 3.0 * LIST_ROW, 100.0), None);
         assert!(page.advance(2));
         page.fit(3);
         assert_eq!(page.refresh(title), Some(true));
