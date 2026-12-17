@@ -47,7 +47,7 @@ In **Now**, adjust the **Volume** slider directly or open **Sound** to switch ou
 
 With the calendar focused and its filter empty, use **← / →** for a day, **↑ / ↓** for a week, **Page Up / Page Down** for a month and **Home** for today. **Enter** switches between week and month. **Tab** moves to other controls. The calendar shows local dates only, with no accounts or event sync.
 
-A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open.
+A successful app launch clears the completed search, including the query behind an actions list. Dismissing the launcher instead keeps your draft selected for the next open. App ranking uses a local history of launch counts and times. If LeanShell can’t read that file, it keeps new activity in memory for the session and leaves the file alone.
 
 Hover an app with several open windows to choose one. If the list is too tall, click **Next** at the bottom to see more or scroll over the list. The last page links back to the first. A left click on a window focuses it; a middle click asks it to close.
 
